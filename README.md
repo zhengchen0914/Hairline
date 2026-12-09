@@ -10,7 +10,14 @@
 | 1 | 无管理员回退：`os.scandir` 遍历建内存索引（父引用存储、路径按需重建） | ✅ |
 | 2 | NTFS MFT 直读（`FSCTL_GET_NTFS_VOLUME_DATA` + `$MFT` 数据 runs）秒级建索引 | ✅ 实测 C 盘 229 万条目 / 19.3s |
 | 2b | USN 日志增量（`FSCTL_READ_USN_JOURNAL`） | ⚠️ 本机环境受阻（见下），改由阶段 3 监控覆盖 |
-| 3 | `ReadDirectoryChangesW` 变更监控（两种模式通用、无需管理员）；索引持久化 warm start | 路线 |
+| 3 | `ReadDirectoryChangesW` 变更监控（两种模式通用、无需管理员）；索引持久化 warm start | ✅ 实测 |
+
+### 阶段 3 实测
+
+- 监控：fixture 内 新建/修改/改名/删除/新目录子树/目录删除子树 6 项全过（事件 O(1) 定位：全路径→下标映射）
+- 持久化：自定义二进制 SFTX v1（names blob + 定长数组），save/load/损坏回退/TTL 全过
+- 暖启动端到端：首启 E 盘 601,831 条目 → 关闭保存 → 二启 **0.2s** 加载（TTL 10 分钟，roots 不符自动回退重建）
+- 测试清单：`test_engine.py` / `test_mft.py`（合成+提权实卷）/ `test_watcher.py` / `test_persist.py` / `test_warmstart.py` / `SIFT_SELFTEST=1 app.py`
 
 ### MFT 实现要点（踩坑实录）
 
