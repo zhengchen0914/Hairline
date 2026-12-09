@@ -58,6 +58,13 @@ def main() -> int:
         t = re.sub(r"u'FileVersion', u'[\d.]+'", f"u'FileVersion', u'{new}.0'", t)
         t = re.sub(r"u'ProductVersion', u'[\d.]+'", f"u'ProductVersion', u'{new}.0'", t)
         vi.write_text(t, encoding="utf-8")
+    rd = ROOT / "README.md"
+    if rd.exists():
+        t = rd.read_text(encoding="utf-8")
+        t = re.sub(r"(releases/download/)v\d+\.\d+\.\d+(/Hairline\.exe)",
+                   rf"\g<1>v{new}\g<2>", t)
+        t = re.sub(r"(直链 )v\d+\.\d+\.\d+", rf"\g<1>v{new}", t)
+        rd.write_text(t, encoding="utf-8")
     git("add", "-A")
     subj = message or f"Hairline v{new}"
     git("commit", "-m", subj)
