@@ -1,0 +1,61 @@
+"""bump.py — 自动版本号：更新 version.py → 提交 → 打 annotated tag。
+
+用法：
+    python bump.py            # 无 tag 时初始 v0.1.0；否则 patch +1
+    python bump.py minor      # 功能版本
+    python bump.py major      #  breaking 版本
+    python bump.py patch -m "说明"   # 自定义 tag/commit 说明
+
+规则：语义化版本；tag 形如 v0.1.0；取最大 tag 递增（非最新提交）。
+"""
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+
+
+def git(*args) -> str:
+    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True,
+                          text=True, check=True).stdout.strip()
+
+
+def main() -> int:
+    kind = "patch"
+    message = ""
+    args = sys.argv[1:]
+    if args and args[0] in ("patch", "minor", "major"):
+        kind = args.pop(0)
+    if "-m" in args:
+        i = args.index("-m")
+        message = args[i + 1] if i + 1 < len(args) else ""
+
+    tags = [t for t in git("tag", "-l", "v*").splitlines()
+            if re.fullmatch(r"v\d+\.\d+\.\d+", t)]
+    if not tags:
+        new = "0.1.0"
+    else:
+        latest = max(tags, key=lambda t: tuple(int(x) for x in t[1:].split(".")))
+        a, b, c = (int(x) for x in latest[1:].split("."))
+        if kind == "major":
+            a, b, c = a + 1, 0, 0
+        elif kind == "minor":
+            a, b, c = a, b + 1, 0
+        else:
+            c += 1
+        new = f"{a}.{b}.{c}"
+
+    (ROOT / "version.py").write_text(f'__version__ = "{new}"\n', encoding="utf-8")
+    git("add", "-A")
+    subj = message or f"Hairline v{new}"
+    git("commit", "-m", subj)
+    git("tag", "-a", f"v{new}", "-m", subj)
+    print(f"v{new} committed & tagged ({kind})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

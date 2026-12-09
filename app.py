@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from engine import NativeIndex, SearchSpec, Result, ready_drives
+from version import __version__
 import mft
 import persist
 import watcher
@@ -408,6 +409,9 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(central)
         self.setStatusBar(QStatusBar())
+        self.version_label = QLabel(f"v{__version__}")
+        self.version_label.setProperty("role", "caption")
+        self.statusBar().addPermanentWidget(self.version_label)
         sc = QAction(self); sc.setShortcut(QKeySequence("Ctrl+F"))
         sc.triggered.connect(lambda: (self.search_edit.setFocus(), self.search_edit.selectAll()))
         self.addAction(sc)

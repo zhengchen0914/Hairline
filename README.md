@@ -50,6 +50,7 @@ pip install PySide6-Essentials
 python app.py                 # 全盘点索引（首次几十秒），之后即时搜索
 python test_engine.py         # fixture 自测（完全独立，不借助外部搜索软件）
 SIFT_SELFTEST=1 python app.py # GUI 离屏自检
+python bump.py [patch|minor|major]   # 自动版本号：更新 version.py + 提交 + 打 tag
 ```
 
 环境变量：`SIFT_SCAN_DRIVES=E,D` 限定盘；`SIFT_SCAN_ROOTS=路径;路径` 限定根（测试/文件夹索引用）。
