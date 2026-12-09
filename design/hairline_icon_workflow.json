@@ -1,0 +1,75 @@
+{
+  "prompt": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "2": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_8b_w4a8.safetensors",
+        "type": "qwen_image"
+      }
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+      }
+    },
+    "4": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "clip": ["2", 0],
+        "text": "Minimalist flat vector app icon for a precision file-search software named Hairline. A rounded-square tile filled with solid light neutral gray-white color #F6F7F9. Centered motif: one hair-thin perfect circle ring in confident medium blue #2F5FE3, the stroke extremely thin like a single hair, with a small solid blue dot at the exact center of the ring, and four ultra-thin short tick marks just outside the ring at top, bottom, left and right, like a precision measuring instrument or a lens reticle. Crisp clean geometry, flat solid colors, generous negative space, perfectly centered composition, no text, no letters, no numbers, no gradient, no shadow, no 3D, no texture, no outer border, single blue accent color with neutral tile only, modern engineering-minimal logo style, legible at 16 pixels."
+      }
+    },
+    "5": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "clip": ["2", 0],
+        "text": ""
+      }
+    },
+    "6": {
+      "class_type": "EmptyLatentImage",
+      "inputs": {
+        "width": 1024,
+        "height": 1024,
+        "batch_size": 1
+      }
+    },
+    "7": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 20261210,
+        "steps": 25,
+        "cfg": 1.0,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": ["1", 0],
+        "positive": ["4", 0],
+        "negative": ["5", 0],
+        "latent_image": ["6", 0]
+      }
+    },
+    "8": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": ["7", 0],
+        "vae": ["3", 0]
+      }
+    },
+    "9": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "hairline_icon",
+        "images": ["8", 0]
+      }
+    }
+  }
+}
