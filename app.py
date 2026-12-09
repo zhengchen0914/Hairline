@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from engine import NativeIndex, SearchSpec, Result
+import mft
 
 PAGE_SIZE = 1000
 DEBOUNCE_MS = 250
@@ -122,11 +123,25 @@ class SearchWorker(QThread):
         try:
             roots_env = os.environ.get("SIFT_SCAN_ROOTS")
             drives_env = os.environ.get("SIFT_SCAN_DRIVES")
-            self.index.scan(
-                roots=roots_env.split(";") if roots_env else None,
-                drives=drives_env.split(",") if drives_env else None,
-                progress=lambda s: self.index_progress.emit(s),
+            drives = drives_env.split(",") if drives_env else None
+            use_mft = (
+                not roots_env
+                and os.environ.get("SIFT_ENGINE") != "traversal"
+                and mft.is_admin()
             )
+            if use_mft:
+                try:
+                    self.index.scan_mft(drives=drives, progress=lambda s: self.index_progress.emit(s))
+                    self.index.start_monitor()
+                except OSError:
+                    self.index.scan(roots=None, drives=drives,
+                                    progress=lambda s: self.index_progress.emit(s))
+            else:
+                self.index.scan(
+                    roots=roots_env.split(";") if roots_env else None,
+                    drives=drives,
+                    progress=lambda s: self.index_progress.emit(s),
+                )
             self.index_progress.emit(self.index.info())
         except Exception as e:
             self.query_done.emit(-1, {"error": e, "result": None})

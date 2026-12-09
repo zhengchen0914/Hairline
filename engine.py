@@ -18,10 +18,13 @@ import ctypes
 import os
 import re
 import string
+import threading
 import time
 from array import array
 from dataclasses import dataclass
 from datetime import datetime
+
+import mft
 
 __all__ = ["SearchSpec", "Result", "QueryResult", "NativeIndex", "ready_drives"]
 
@@ -86,6 +89,10 @@ class NativeIndex:
         self.entry_count = 0
         self.scan_seconds = 0.0
         self.roots: list[str] = []
+        self.tomb = bytearray()          # USN 删除墓碑（保持数组下标稳定）
+        self.rec_map: dict[int, int] = {}   # MFT 记录号 → 条目下标
+        self.mode = "traversal"
+        self._monitor = None
 
     # -- 建索引 -----------------------------------------------------------
 
@@ -100,6 +107,9 @@ class NativeIndex:
         self.mtimes = array("q")
         self.drive_of = []
         self._path_cache.clear()
+        self.tomb = bytearray()
+        self.rec_map = {}
+        self.mode = "traversal"
 
         if roots:
             self.roots = [os.path.abspath(r) for r in roots]
@@ -151,6 +161,7 @@ class NativeIndex:
         self.sizes.append(size)
         self.mtimes.append(mtime)
         self.drive_of.append(letter)
+        self.tomb.append(0)
         return idx
 
     # -- 路径重建 -----------------------------------------------------------
@@ -173,7 +184,88 @@ class NativeIndex:
         return full, path
 
     def info(self) -> str:
-        return f"Sift 自主索引 · {self.entry_count:,} 条目 · 建索引 {self.scan_seconds:.1f}s"
+        mode = "MFT+USN" if self.mode == "mft" else "遍历"
+        return f"Sift 自主索引（{mode}） · {self.entry_count:,} 条目 · 建索引 {self.scan_seconds:.1f}s"
+
+    # -- MFT 直读（需管理员） -------------------------------------------------
+
+    def scan_mft(self, drives: list[str] | None = None, progress=None) -> None:
+        t0 = time.perf_counter()
+        mft.enable_volume_privileges()
+        self.names.clear()
+        self.names_lower.clear()
+        self.parents = array("i")
+        self.is_dir = bytearray()
+        self.sizes = array("q")
+        self.mtimes = array("q")
+        self.drive_of = []
+        self.tomb = bytearray()
+        self.rec_map = {}
+        self._path_cache.clear()
+        self.roots = []
+        letters = drives or ready_drives()
+        handles = {}
+        root_by_letter = {}
+        for letter in letters:
+            h = mft.open_volume(letter)
+            handles[letter] = h
+            vd = mft.volume_data(h)
+            root_idx = self._add(f"{letter}:\\", -1, True, 0, 0, letter)
+            self.rec_map[5] = root_idx
+            root_by_letter[letter] = root_idx
+            self.roots.append(f"{letter}:\\")
+            for ri, rec in mft.iter_mft(h, vd, progress):
+                if ri == 5 or ri < 16:
+                    continue          # 根已建；跳过元文件
+                mtime = (rec["mtime"] - mft.EPOCH_DIFF_100NS) // 10_000_000 if rec["mtime"] else 0
+                # 硬链接展开：每个 Win32 名字一条条目；父记录号暂存，扫完统一映射
+                for _ns, parent_rec, name in rec["names"]:
+                    if name.startswith("$"):
+                        continue
+                    idx = self._add(name, parent_rec, rec["is_dir"], rec["size"], mtime, letter)
+                    self.rec_map.setdefault(ri, idx)
+        for i in range(len(self.names)):
+            pr = self.parents[i]
+            if pr >= 0:
+                self.parents[i] = self.rec_map.get(pr, root_by_letter.get(self.drive_of[i], 0))
+        self._mft_handles = handles
+        self.mode = "mft"
+        self.entry_count = len(self.names)
+        self.scan_seconds = time.perf_counter() - t0
+
+    def start_monitor(self):
+        """MFT 模式下启动 USN 增量监控线程（daemon）。"""
+        if self.mode != "mft" or self._monitor is not None:
+            return self._monitor
+        self._monitor = UsnMonitor(self)
+        self._monitor.start()
+        return self._monitor
+
+    def apply_usn(self, letter: str, ev: dict) -> None:
+        reason = ev["reason"]
+        ref = ev["ref"]
+        if reason & (mft.USN_REASON_FILE_CREATE | mft.USN_REASON_RENAME_NEW_NAME):
+            if ref in self.rec_map:
+                return
+            parent_idx = self.rec_map.get(ev["parent"], 0)
+            is_dir = bool(ev["attrs"] & 0x10)
+            idx = self._add(ev["name"], parent_idx, is_dir, 0, int(time.time()), letter)
+            self.rec_map[ref] = idx
+            self.entry_count = len(self.names)
+        elif reason & (mft.USN_REASON_FILE_DELETE | mft.USN_REASON_RENAME_OLD_NAME):
+            idx = self.rec_map.pop(ref, None)
+            if idx is not None:
+                self.tomb[idx] = 1
+        elif reason & mft.USN_REASON_CLOSE:
+            idx = self.rec_map.get(ref)
+            if idx is not None and not self.tomb[idx] and not self.is_dir[idx]:
+                full, _ = self.paths_of(idx)
+                try:
+                    st = os.stat(full)
+                    self.sizes[idx] = st.st_size
+                    self.mtimes[idx] = int(st.st_mtime)
+                except OSError:
+                    pass
 
     # -- 搜索 ---------------------------------------------------------------
 
@@ -198,6 +290,8 @@ class NativeIndex:
         names = self.names if spec.match_case else self.names_lower
         matched: list[int] = []
         for i in range(len(names)):
+            if self.tomb[i]:
+                continue
             if drives and self.drive_of[i] not in drives:
                 continue
             if spec.files_only and self.is_dir[i]:
@@ -248,3 +342,44 @@ class NativeIndex:
                 date_modified=datetime.fromtimestamp(self.mtimes[i]) if self.mtimes[i] else None,
             ))
         return QueryResult(total, results, (time.perf_counter() - t0) * 1000.0)
+
+
+class UsnMonitor(threading.Thread):
+    """阻塞读 USN 日志，把变更增量应用到索引（daemon，退出随进程）。"""
+
+    def __init__(self, index: NativeIndex):
+        super().__init__(daemon=True, name="sift-usn")
+        self.index = index
+        self._stop = threading.Event()
+        self.applied = 0
+
+    def stop(self):
+        self._stop.set()
+
+    def run(self):
+        handles = getattr(self.index, "_mft_handles", {})
+        journals = {}
+        for letter, h in handles.items():
+            try:
+                jd = mft.query_journal(h)
+                journals[letter] = (h, jd.UsnJournalID, jd.NextUsn)
+            except OSError:
+                continue
+        while not self._stop.is_set():
+            idle = True
+            for letter, (h, jid, next_usn) in list(journals.items()):
+                if self._stop.is_set():
+                    return
+                try:
+                    new_usn, events = mft.read_journal(h, jid, next_usn)
+                except OSError:
+                    journals.pop(letter, None)
+                    continue
+                journals[letter] = (h, jid, new_usn)
+                for ev in events:
+                    self.index.apply_usn(letter, ev)
+                    self.applied += 1
+                if events:
+                    idle = False
+            if idle:
+                self._stop.wait(0.2)
