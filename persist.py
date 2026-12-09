@@ -23,7 +23,7 @@ TTL_SECONDS = 600
 
 def default_path() -> Path:
     base = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
-    d = base / "Sift"
+    d = base / "Hairline"
     d.mkdir(parents=True, exist_ok=True)
     return d / "index.bin"
 

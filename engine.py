@@ -1,4 +1,4 @@
-"""engine.py — Sift 自主文件索引引擎（独立项目，不依赖任何外部搜索软件）。
+"""engine.py — Hairline 自主文件索引引擎（独立项目，不依赖任何外部搜索软件）。
 
 原理路线（Everything 的核心思想，自主实现）：
 - 阶段 1（本文件当前）：无管理员回退路径 —— os.scandir 遍历建内存索引，
@@ -186,7 +186,7 @@ class NativeIndex:
 
     def info(self) -> str:
         mode = "MFT+USN" if self.mode == "mft" else "遍历"
-        return f"Sift 自主索引（{mode}） · {self.entry_count:,} 条目 · 建索引 {self.scan_seconds:.1f}s"
+        return f"Hairline 自主索引（{mode}） · {self.entry_count:,} 条目 · 建索引 {self.scan_seconds:.1f}s"
 
     # -- MFT 直读（需管理员） -------------------------------------------------
 
@@ -424,7 +424,7 @@ class UsnMonitor(threading.Thread):
     """阻塞读 USN 日志，把变更增量应用到索引（daemon，退出随进程）。"""
 
     def __init__(self, index: NativeIndex):
-        super().__init__(daemon=True, name="sift-usn")
+        super().__init__(daemon=True, name="hairline-usn")
         self.index = index
         self._stop = threading.Event()
         self.applied = 0

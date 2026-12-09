@@ -42,7 +42,7 @@ class OVERLAPPED(C.Structure):
 
 class DirectoryWatcher(threading.Thread):
     def __init__(self, index):
-        super().__init__(daemon=True, name="sift-watch")
+        super().__init__(daemon=True, name="hairline-watch")
         self.index = index
         self._stop = threading.Event()
         self.applied = 0

@@ -1,4 +1,4 @@
-"""test_engine.py — Sift 引擎 fixture 自测（完全独立，不借助任何外部搜索软件）。
+"""test_engine.py — Hairline 引擎 fixture 自测（完全独立，不借助任何外部搜索软件）。
 
 运行：python test_engine.py
 """

@@ -1,4 +1,4 @@
-"""app.py — Sift：自主索引的桌面文件搜索工具（独立项目，PySide6）。
+"""app.py — Hairline：自主索引的桌面文件搜索工具（独立项目，PySide6）。
 
 不依赖任何外部搜索软件：索引由 engine.NativeIndex 自主建立。
 运行：python app.py
@@ -256,7 +256,7 @@ class ResultModel(QAbstractTableModel):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Sift · 文件搜索")
+        self.setWindowTitle("Hairline · 文件搜索")
         self.resize(1080, 680)
         self.setMinimumSize(860, 520)
         self._seq = 0
@@ -561,7 +561,7 @@ class MainWindow(QMainWindow):
         rows = self.model._rows
         if not rows:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "导出 CSV", "sift_results.csv", "CSV 文件 (*.csv)")
+        path, _ = QFileDialog.getSaveFileName(self, "导出 CSV", "hairline_results.csv", "CSV 文件 (*.csv)")
         if not path:
             return
         try:
@@ -616,7 +616,7 @@ def _selftest() -> int:
 
 def main() -> int:
     app = QApplication(sys.argv)
-    app.setApplicationName("Sift")
+    app.setApplicationName("Hairline")
     app.setStyleSheet(QSS)
     win = MainWindow()
     win.show()

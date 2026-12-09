@@ -1,4 +1,4 @@
-"""mft.py — NTFS MFT 直读 + USN 日志增量（Sift 阶段 2，需管理员）。
+"""mft.py — NTFS MFT 直读 + USN 日志增量（Hairline 阶段 2，需管理员）。
 
 原理（Everything 的核心思想，自主实现）：
 - FSCTL_GET_NTFS_VOLUME_DATA 取 MftStartLcn / BytesPerFileRecordSegment 等；
