@@ -17,7 +17,7 @@ from PySide6.QtCore import (
     QMutex, QMutexLocker, Qt, QThread, QTimer, QWaitCondition, Signal,
     QStorageInfo, QAbstractTableModel, QModelIndex,
 )
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtGui import QAction, QIcon, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
@@ -622,6 +622,9 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("Hairline")
     app.setStyleSheet(QSS)
+    icon_path = Path(__file__).resolve().parent / "design" / "hairline_icon.png"
+    if icon_path.is_file():
+        app.setWindowIcon(QIcon(str(icon_path)))
     win = MainWindow()
     win.show()
     return app.exec()
