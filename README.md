@@ -1,78 +1,47 @@
-# Hairline — 自主索引的桌面文件搜索
+# Hairline
 
-**独立项目**：与 Mio / Everything 无任何代码或运行依赖。索引完全自主建立。
-名字 Hairline = 毫发级精度：再细再藏的文件也找得到。
+自主索引的桌面文件搜索工具。**不依赖 Everything 或任何外部搜索软件**，索引完全自主建立。
 
-## 原理路线（Everything 的核心思想，自主实现）
+## 介绍
 
-| 阶段 | 内容 | 状态 |
-|---|---|---|
-| 1 | 无管理员回退：`os.scandir` 遍历建内存索引（父引用存储、路径按需重建） | ✅ |
-| 2 | NTFS MFT 直读（`FSCTL_GET_NTFS_VOLUME_DATA` + `$MFT` 数据 runs）秒级建索引 | ✅ 实测 C 盘 229 万条目 / 19.3s |
-| 2b | USN 日志增量（`FSCTL_READ_USN_JOURNAL`） | ⚠️ 本机环境受阻（见下），改由阶段 3 监控覆盖 |
-| 3 | `ReadDirectoryChangesW` 变更监控（两种模式通用、无需管理员）；索引持久化 warm start | ✅ 实测 |
+- **自主索引引擎**：管理员模式直读 NTFS MFT（覆盖权限盲区，数百万条目约 20 秒建索引）；普通模式自动回退目录遍历，无需管理员
+- **实时监控**：文件新建/修改/改名/删除秒级反映到搜索结果
+- **暖启动**：索引自动保存，重启后秒级恢复（10 分钟内）
+- **毫秒级搜索**：330 万条目全量索引下各类查询 30–210 ms
+- **搜索能力**：关键词（空格分词 = 同时包含）、在结果中二次搜索、盘符多选、文件大类/精确后缀过滤、区分大小写/匹配路径/全词/正则、名称/大小/修改时间/路径排序、分页加载
+- **文件操作**：双击打开、右键资源管理器定位、复制路径/文件名、导出 CSV
+- 工程极简界面，单文件免安装
 
-### 阶段 3 实测
+## 使用
 
-- 监控：fixture 内 新建/修改/改名/删除/新目录子树/目录删除子树 6 项全过（事件 O(1) 定位：全路径→下标映射）
-- 持久化：自定义二进制 SFTX v1（names blob + 定长数组），save/load/损坏回退/TTL 全过
-- 暖启动端到端：首启 E 盘 601,831 条目 → 关闭保存 → 二启 **0.2s** 加载（TTL 10 分钟，roots 不符自动回退重建）
-- 测试清单：`test_engine.py` / `test_mft.py`（合成+提权实卷）/ `test_watcher.py` / `test_persist.py` / `test_warmstart.py` / `SIFT_SELFTEST=1 app.py`
+### 下载运行
 
-### MFT 实现要点（踩坑实录）
+1. 到 [Releases](https://github.com/zhengchen0914/Hairline/releases) 下载最新 `Hairline.exe`（或[直链 v0.1.1](https://github.com/zhengchen0914/Hairline/releases/download/v0.1.1/Hairline.exe)）
+2. 双击即用（普通模式 = 遍历索引）
+3. 想要更全更快：**右键 → 以管理员身份运行**（MFT 模式）
 
-- 硬链接：一条 MFT 记录多个 `$FILE_NAME`；**Win11 24H2 的 System32 硬链接名存放在
-  POSIX 命名空间(ns=0)**，只取 Win32 名会丢链接；按 (父,名) 去重后全展开
-- MFT 槽序不保证父记录先于子记录 → 两-pass：先存父记录号，扫完统一映射
-- 非 resident `$DATA` 的 runs 合计是 cluster 数，需乘 BytesPerCluster
-- ctypes marshalling：`GetCurrentProcess` 伪句柄必须 restype=HANDLE；
-  错误码用 `WinDLL(use_last_error=True)` + `ctypes.WinError` 保留 winerror
-- USN 需启用 SeManageVolumePrivilege（已实现 enable_volume_privileges）
+首次运行建立索引（几十秒，状态栏有进度），完成后即时搜索；关闭时自动保存索引。
 
-### USN 环境受阻记录
+### 操作速览
 
-本机（Win11 24H2）提权后 `FSCTL_QUERY_USN_JOURNAL`/`READ_USN_JOURNAL` 均返回
-ERROR_INVALID_FUNCTION(1)；已排除：句柄 share/flags/access 矩阵、输入缓冲、V0/V2 输出结构、
-FSCTL 编码暴破(0x900B0–0x900BF)、特权启用；同进程内 `fsutil usn queryjournal` 成功
-（journal 存在，最大记录版本 4）。原因未明，增量监控改走 ReadDirectoryChangesW。
+| 操作 | 方式 |
+|---|---|
+| 搜索 | 顶部输入框，回车或停手即搜 |
+| 结果内再过滤 | 「在结果中搜索」输入框 |
+| 限定盘符/类型 | 过滤面板勾选盘符、选大类或填精确后缀（如 `pdf,docx`） |
+| 排序 | 点击表头 |
+| 打开/定位/复制/导出 | 双击或右键菜单 |
+| 快捷键 | Ctrl+F 聚焦搜索、F5 刷新 |
 
-参考（原理学习，非代码依赖）：
-- [nfi.py — NTFS MFT 解析的 Python 实现](https://gist.github.com/UserUnknownFactor/465182a34594090246bda1f2e4a4724f)
-- [ultrasearch — MFT 枚举 + 全文索引的 Rust 架构](https://github.com/Dicklesworthstone/ultrasearch)
-- [FSearch — Linux 下的同类开源实现](https://github.com/cboxdoerfer/fsearch)
-- [FSCTL_GET_NTFS_VOLUME_DATA](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_get_ntfs_volume_data) /
-  [FSCTL_READ_USN_JOURNAL](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_read_usn_journal)
-
-## 运行
+### 从源码运行
 
 ```powershell
 pip install PySide6-Essentials
-python app.py                 # 全盘点索引（首次几十秒），之后即时搜索
-python test_engine.py         # fixture 自测（完全独立，不借助外部搜索软件）
-SIFT_SELFTEST=1 python app.py # GUI 离屏自检
-python bump.py [patch|minor|major]   # 自动版本号：更新 version.py + 提交 + 打 tag
+python app.py
 ```
 
-环境变量：`SIFT_SCAN_DRIVES=E,D` 限定盘；`SIFT_SCAN_ROOTS=路径;路径` 限定根（测试/文件夹索引用）。
+### 说明
 
-## 功能（v0.0.1）
-
-- 关键词搜索（空格分词 = AND）、结果内二次搜索、盘符多选 chip、大类/精确后缀过滤
-- 区分大小写 / 匹配路径 / 全词 / 正则；表头排序（名称/大小/修改时间/路径）；分页加载
-- 右键打开 / 资源管理器定位 / 复制路径 / 导出 CSV；Ctrl+F、F5、双击打开
-- 设计语言：工程极简（单强调蓝 #2F5FE3 + 中性阶、8pt 栅格、两种圆角）
-
-## 已知限制（v0.0.1）
-
-- 遍历索引受 ACL 限制：无权限目录跳过（MFT 路径实现后消除）
-- 不穿越符号链接/联结（防环）
-- 索引在内存，重启重建；无实时变更监控（阶段 3）
-- 搜索为线性扫描（60 万条目约 0.1–0.5s）；MFT + 倒排/三元组优化在路线中
-
-## 结构
-
-```
-engine.py       自主索引引擎（存储/扫描/搜索）
-app.py          PySide6 GUI + 搜索工作线程
-test_engine.py  fixture 自测
-```
+- 仅支持 Windows x64
+- 遍历模式跳过无权限目录；MFT 模式无此限制
+- 正则模式下盘符/类型过滤不可用（界面会自动禁用并提示）
