@@ -93,6 +93,7 @@ class NativeIndex:
         self.rec_map: dict[int, int] = {}   # MFT 记录号 → 条目下标
         self.mode = "traversal"
         self._monitor = None
+        self.path_map: dict[str, int] = {}
 
     # -- 建索引 -----------------------------------------------------------
 
@@ -240,6 +241,81 @@ class NativeIndex:
         self._monitor = UsnMonitor(self)
         self._monitor.start()
         return self._monitor
+
+    # -- 变更监控应用（ReadDirectoryChangesW） --------------------------------
+
+    def build_path_map(self) -> None:
+        """全路径 → 条目下标（监控用 O(1) 定位）。"""
+        self.path_map = {}
+        for i in range(len(self.names)):
+            if not self.tomb[i]:
+                self.path_map[self.paths_of(i)[0]] = i
+
+    def _parent_idx_of(self, full: str) -> int:
+        parent = full.rsplit("\\", 1)[0]
+        if len(parent) == 2 and parent[1] == ":":
+            parent += "\\"
+        idx = self.path_map.get(parent)
+        if idx is None:
+            # 父目录不在索引（新建目录链）：逐层补建
+            parts = parent.split("\\")
+            cur = self.path_map.get(parts[0] + "\\" if parts[0].endswith(":") else parts[0], 0)
+            acc = parts[0]
+            for p in parts[1:]:
+                acc = acc + "\\" + p
+                nxt = self.path_map.get(acc)
+                if nxt is None:
+                    nxt = self._add(p, cur, True, 0, int(time.time()), acc[0].upper())
+                    self.path_map[acc] = nxt
+                    self.entry_count = len(self.names)
+                cur = nxt
+            idx = cur
+        return idx
+
+    def apply_change(self, action: int, full: str) -> None:
+        import watcher as _w
+        if action in (_w.ACTION_ADDED, _w.ACTION_RENAME_NEW):
+            if full in self.path_map:
+                return
+            try:
+                st = os.stat(full)
+            except OSError:
+                return
+            is_dir = os.path.isdir(full)
+            pidx = self._parent_idx_of(full)
+            letter = full[0].upper() if len(full) > 1 and full[1] == ":" else ""
+            idx = self._add(os.path.basename(full), pidx, is_dir,
+                            0 if is_dir else st.st_size, int(st.st_mtime), letter)
+            self.path_map[full] = idx
+            self.entry_count = len(self.names)
+        elif action in (_w.ACTION_REMOVED, _w.ACTION_RENAME_OLD):
+            idx = self.path_map.pop(full, None)
+            if idx is None:
+                return
+            self.tomb[idx] = 1
+            if self.is_dir[idx]:
+                dead = {idx}
+                changed = True
+                while changed:
+                    changed = False
+                    for i in range(len(self.parents)):
+                        if not self.tomb[i] and self.parents[i] in dead:
+                            self.tomb[i] = 1
+                            dead.add(i)
+                            changed = True
+                for p, i in list(self.path_map.items()):
+                    if i in dead:
+                        del self.path_map[p]
+        elif action == _w.ACTION_MODIFIED:
+            idx = self.path_map.get(full)
+            if idx is None or self.tomb[idx] or self.is_dir[idx]:
+                return
+            try:
+                st = os.stat(full)
+                self.sizes[idx] = st.st_size
+                self.mtimes[idx] = int(st.st_mtime)
+            except OSError:
+                pass
 
     def apply_usn(self, letter: str, ev: dict) -> None:
         reason = ev["reason"]

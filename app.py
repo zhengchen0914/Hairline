@@ -25,8 +25,10 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
 )
 
-from engine import NativeIndex, SearchSpec, Result
+from engine import NativeIndex, SearchSpec, Result, ready_drives
 import mft
+import persist
+import watcher
 
 PAGE_SIZE = 1000
 DEBOUNCE_MS = 250
@@ -117,6 +119,9 @@ class SearchWorker(QThread):
         with QMutexLocker(self._mutex):
             self._stop = True
             self._wake.wakeOne()
+        w = getattr(self, "_watcher", None)
+        if w:
+            w.stop()
         self.wait(5000)
 
     def run(self):
@@ -124,24 +129,38 @@ class SearchWorker(QThread):
             roots_env = os.environ.get("SIFT_SCAN_ROOTS")
             drives_env = os.environ.get("SIFT_SCAN_DRIVES")
             drives = drives_env.split(",") if drives_env else None
-            use_mft = (
-                not roots_env
-                and os.environ.get("SIFT_ENGINE") != "traversal"
-                and mft.is_admin()
-            )
-            if use_mft:
-                try:
-                    self.index.scan_mft(drives=drives, progress=lambda s: self.index_progress.emit(s))
-                    self.index.start_monitor()
-                except OSError:
-                    self.index.scan(roots=None, drives=drives,
-                                    progress=lambda s: self.index_progress.emit(s))
+            intended = ([os.path.abspath(r) for r in roots_env.split(";")] if roots_env
+                        else [f"{l}:\\" for l in (drives or ready_drives())])
+            warm = None
+            if not os.environ.get("SIFT_NO_PERSIST"):
+                loaded, age = persist.load()
+                if loaded is not None and sorted(loaded.roots) == sorted(intended):
+                    warm = (loaded, age)
+            if warm:
+                self.index = warm[0]
+                self.index_progress.emit(f"暖启动 · 缓存 {warm[1]:.0f}s 前 · {self.index.info()}")
             else:
-                self.index.scan(
-                    roots=roots_env.split(";") if roots_env else None,
-                    drives=drives,
-                    progress=lambda s: self.index_progress.emit(s),
+                use_mft = (
+                    not roots_env
+                    and os.environ.get("SIFT_ENGINE") != "traversal"
+                    and mft.is_admin()
                 )
+                if use_mft:
+                    try:
+                        self.index.scan_mft(drives=drives, progress=lambda s: self.index_progress.emit(s))
+                        self.index.start_monitor()
+                    except OSError:
+                        self.index.scan(roots=None, drives=drives,
+                                        progress=lambda s: self.index_progress.emit(s))
+                else:
+                    self.index.scan(
+                        roots=roots_env.split(";") if roots_env else None,
+                        drives=drives,
+                        progress=lambda s: self.index_progress.emit(s),
+                    )
+            if not os.environ.get("SIFT_NO_WATCH"):
+                self._watcher = watcher.DirectoryWatcher(self.index)
+                self._watcher.start()
             self.index_progress.emit(self.index.info())
         except Exception as e:
             self.query_done.emit(-1, {"error": e, "result": None})
@@ -558,6 +577,11 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "导出失败", str(e))
 
     def closeEvent(self, event):
+        if not os.environ.get("SIFT_NO_PERSIST"):
+            try:
+                persist.save(self.worker.index)
+            except OSError:
+                pass
         self.worker.stop()
         super().closeEvent(event)
 
@@ -572,6 +596,8 @@ def _selftest() -> int:
         with open(os.path.join(root, "sift_alpha.txt"), "w") as f:
             f.write("x")
         os.environ["SIFT_SCAN_ROOTS"] = root
+        os.environ["SIFT_NO_PERSIST"] = "1"
+        os.environ["SIFT_NO_WATCH"] = "1"
         app = QApplication([])
         app.setStyleSheet(QSS)
         win = MainWindow()
