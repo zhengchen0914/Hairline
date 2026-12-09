@@ -32,7 +32,8 @@ def main() -> int:
     a = QApplication([])
     w = appmod.MainWindow()
     w.show()
-    ok = wait(lambda: w.worker.index.entry_count > 0)
+    ok = wait(lambda: w.worker.index.entry_count > 0
+              and not w.worker._scan_thread.is_alive())
     assert ok, "首启索引失败"
     n1 = w.worker.index.entry_count
     s1 = w.worker.index.scan_seconds
@@ -42,7 +43,8 @@ def main() -> int:
     t0 = time.perf_counter()
     w2 = appmod.MainWindow()
     w2.show()
-    ok = wait(lambda: w2.worker.index.entry_count > 0, timeout=30)
+    ok = wait(lambda: w2.worker.index.entry_count > 0
+              and not w2.worker._scan_thread.is_alive(), timeout=30)
     load_s = time.perf_counter() - t0
     assert ok, "二启加载失败"
     n2 = w2.worker.index.entry_count

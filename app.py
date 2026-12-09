@@ -11,6 +11,7 @@ import csv
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -126,6 +127,27 @@ class SearchWorker(QThread):
         self.wait(5000)
 
     def run(self):
+        # 渐进索引：扫描在后台线程，查询立即服务（部分索引），扫完自动刷新
+        self._last = None
+        self._scan_thread = threading.Thread(target=self._do_scan, daemon=True,
+                                             name="hairline-scan")
+        self._scan_thread.start()
+        while True:
+            with QMutexLocker(self._mutex):
+                while self._pending is None and not self._stop:
+                    self._wake.wait(self._mutex)
+                if self._stop:
+                    return
+                seq, spec = self._pending
+                self._pending = None
+            self._last = (seq, spec)
+            try:
+                qr = self.index.search(spec)
+                self.query_done.emit(seq, {"error": None, "result": qr})
+            except Exception as e:
+                self.query_done.emit(seq, {"error": e, "result": None})
+
+    def _do_scan(self):
         try:
             roots_env = os.environ.get("SIFT_SCAN_ROOTS")
             drives_env = os.environ.get("SIFT_SCAN_DRIVES")
@@ -159,28 +181,25 @@ class SearchWorker(QThread):
                         drives=drives,
                         progress=lambda s: self.index_progress.emit(s),
                     )
+            # 扫描期间可能已建过部分 blob/倒排，作废后重建全量
+            self.index._name_low = None
+            self.index._path_low = None
+            self.index._ext_post = None
             if not os.environ.get("SIFT_NO_WATCH"):
                 self._watcher = watcher.DirectoryWatcher(self.index)
                 self._watcher.start()
             self.index_progress.emit("建立搜索加速结构…")
             self.index.prebuild()
             self.index_progress.emit(self.index.info())
+            if self._last:
+                seq, spec = self._last
+                try:
+                    qr = self.index.search(spec)
+                    self.query_done.emit(seq, {"error": None, "result": qr})
+                except Exception as e:
+                    self.query_done.emit(seq, {"error": e, "result": None})
         except Exception as e:
             self.query_done.emit(-1, {"error": e, "result": None})
-            return
-        while True:
-            with QMutexLocker(self._mutex):
-                while self._pending is None and not self._stop:
-                    self._wake.wait(self._mutex)
-                if self._stop:
-                    return
-                seq, spec = self._pending
-                self._pending = None
-            try:
-                qr = self.index.search(spec)
-                self.query_done.emit(seq, {"error": None, "result": qr})
-            except Exception as e:
-                self.query_done.emit(seq, {"error": e, "result": None})
 
 
 class ResultModel(QAbstractTableModel):
@@ -583,7 +602,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "导出失败", str(e))
 
     def closeEvent(self, event):
-        if not os.environ.get("SIFT_NO_PERSIST"):
+        scan_t = getattr(self.worker, "_scan_thread", None)
+        if not os.environ.get("SIFT_NO_PERSIST") and not (scan_t and scan_t.is_alive()):
             try:
                 persist.save(self.worker.index)
             except OSError:

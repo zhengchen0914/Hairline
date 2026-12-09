@@ -206,55 +206,66 @@ def decode_data_runs(buf: bytes, off: int) -> list[tuple[int, int]]:
     return runs
 
 
+_U16 = struct.Struct("<H")
+_U32 = struct.Struct("<I")
+_U64 = struct.Struct("<Q")
+_ATTR_HDR = struct.Struct("<II")
+_MASK48 = 0xFFFFFFFFFFFF
+
+
 def parse_record(buf: bytes, sector_size: int = 512, bytes_per_cluster: int = 4096) -> dict | None:
-    """解析单条 FILE 记录；返回 {name, parent, is_dir, size, mtime, namespace}。"""
+    """解析单条 FILE 记录；返回 {name, parent, is_dir, size, mtime, namespace, names}。"""
     if len(buf) < 48 or buf[0:4] != b"FILE":
         return None
     b = bytearray(buf)
-    usa_ofs, usa_count = struct.unpack_from("<HH", b, 4)
+    usa_ofs = _U16.unpack_from(b, 4)[0]
+    usa_count = _U16.unpack_from(b, 6)[0]
     if usa_ofs == 0 or usa_count == 0 or usa_ofs + usa_count * 2 > len(b):
         return None
-    seq = struct.unpack_from("<H", b, usa_ofs)[0]
+    seq = _U16.unpack_from(b, usa_ofs)[0]
     for i in range(1, usa_count):
         end = i * sector_size - 2
         if end + 2 > len(b):
             return None
-        if struct.unpack_from("<H", b, end)[0] != seq:
+        if _U16.unpack_from(b, end)[0] != seq:
             return None  # fixup 校验失败（撕裂写）
-        struct.pack_into("<H", b, end, struct.unpack_from("<H", b, usa_ofs + i * 2)[0])
-    flags = struct.unpack_from("<H", b, 22)[0]
+        _U16.pack_into(b, end, _U16.unpack_from(b, usa_ofs + i * 2)[0])
+    flags = _U16.unpack_from(b, 22)[0]
     if not flags & 0x01:
         return None  # 未使用
     is_dir = bool(flags & 0x02)
-    attr_off = struct.unpack_from("<H", b, 20)[0]
+    pos = _U16.unpack_from(b, 20)[0]
     names = []
     mtime = 0
     size = 0
-    pos = attr_off
+    have_name = have_size = have_time = False
     while pos + 8 <= len(b):
-        a_type, a_len = struct.unpack_from("<II", b, pos)
+        a_type, a_len = _ATTR_HDR.unpack_from(b, pos)
         if a_type == 0xFFFFFFFF or a_len == 0 or pos + a_len > len(b):
             break
         non_res = b[pos + 8]
-        if a_type == 0x10 and not non_res:  # $STANDARD_INFORMATION
-            v_off = struct.unpack_from("<H", b, pos + 20)[0]
-            mtime = struct.unpack_from("<Q", b, pos + v_off + 8)[0]
-        elif a_type == 0x30 and not non_res:  # $FILE_NAME
-            v_off = struct.unpack_from("<H", b, pos + 20)[0]
-            v = pos + v_off
-            parent = struct.unpack_from("<Q", b, v)[0] & 0xFFFFFFFFFFFF
+        if a_type == 0x30 and not non_res:  # $FILE_NAME
+            v = pos + _U16.unpack_from(b, pos + 20)[0]
+            parent = _U64.unpack_from(b, v)[0] & _MASK48
             name_len = b[v + 64]
             ns = b[v + 65]
             name = b[v + 66:v + 66 + name_len * 2].decode("utf-16-le", "replace")
             names.append((ns, parent, name))
+            have_name = True
+        elif a_type == 0x10 and not non_res:  # $STANDARD_INFORMATION
+            v = pos + _U16.unpack_from(b, pos + 20)[0]
+            mtime = _U64.unpack_from(b, v + 8)[0]
+            have_time = True
         elif a_type == 0x80:  # $DATA
             if non_res:
-                run_off = struct.unpack_from("<H", b, pos + 32)[0]
-                clusters = sum(n for _, n in decode_data_runs(bytes(b), pos + run_off))
-                size = clusters * bytes_per_cluster
+                run_off = _U16.unpack_from(b, pos + 32)[0]
+                size = sum(n for _, n in decode_data_runs(b, pos + run_off)) * bytes_per_cluster
             else:
-                size = struct.unpack_from("<I", b, pos + 16)[0]
+                size = _U32.unpack_from(b, pos + 16)[0]
+            have_size = True
         pos += a_len
+        if have_name and have_size and have_time:
+            break  # 早退：所需字段齐备即停，跳过其余属性
     if not names:
         return None
     chosen = None
@@ -325,7 +336,7 @@ def iter_mft(h, vd: NTFS_VOLUME_DATA_BUFFER, progress=None):
     runs = mft_runs(h, vd)
     max_rec = vd.MftValidDataLength // frs
     rec_index = 0
-    chunk_records = max(1, (4 * 1024 * 1024) // frs)
+    chunk_records = max(1, (16 * 1024 * 1024) // frs)
     for lcn, clusters in runs:
         extent_records = clusters * bpc // frs
         base = lcn * bpc

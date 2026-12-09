@@ -76,6 +76,90 @@ def ready_drives() -> list[str]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# 多进程 worker（模块级，Windows spawn 可 pickle）
+# ---------------------------------------------------------------------------
+
+def _scan_subtree(path: str):
+    """子树遍历（不含子树根），父下标 -1 表示挂到调用方指定的父条目。"""
+    names = []
+    parents = array("i")
+    is_dir = bytearray()
+    sizes = array("q")
+    mtimes = array("q")
+    stack = [(path, -1)]
+    while stack:
+        dirpath, parent_idx = stack.pop()
+        try:
+            it = os.scandir(dirpath)
+        except OSError:
+            continue
+        with it:
+            for entry in it:
+                try:
+                    symlink = entry.is_symlink()
+                    d = entry.is_dir(follow_symlinks=False)
+                    if d and (symlink or entry.is_junction()):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                    size = 0 if d else st.st_size
+                    mtime = int(st.st_mtime)
+                except OSError:
+                    continue
+                idx = len(names)
+                names.append(entry.name)
+                parents.append(parent_idx)
+                is_dir.append(1 if d else 0)
+                sizes.append(size)
+                mtimes.append(mtime)
+                if d:
+                    stack.append((entry.path, idx))
+    return names, parents, is_dir, sizes, mtimes
+
+
+def _mft_job(args):
+    """解析指定 MFT extents 分块，返回已展开的局部数组块（父为记录号）。"""
+    import mft
+    letter, extents, max_rec, frs, bpc, sector = args
+    mft.enable_volume_privileges()
+    h = mft.open_volume(letter)
+    names = []
+    parents = array("i")
+    is_dir = bytearray()
+    sizes = array("q")
+    mtimes = array("q")
+    ris = array("i")
+    try:
+        chunk = max(1, (16 * 1024 * 1024) // frs)
+        for start_rec, lcn, clusters in extents:
+            n = clusters * bpc // frs
+            done = 0
+            while done < n:
+                take = min(chunk, n - done)
+                data = mft._read_at(h, lcn * bpc + done * frs, take * frs)
+                for k in range(take):
+                    ri = start_rec + done + k
+                    if ri >= max_rec:
+                        break
+                    rec = mft.parse_record(data[k * frs:(k + 1) * frs], sector, bpc)
+                    if rec is None or ri < 16 or ri == 5:
+                        continue
+                    mtime = (rec["mtime"] - mft.EPOCH_DIFF_100NS) // 10_000_000 if rec["mtime"] else 0
+                    for _ns, parent_rec, name in rec["names"]:
+                        if name.startswith("$"):
+                            continue
+                        names.append(name)
+                        parents.append(parent_rec)
+                        is_dir.append(1 if rec["is_dir"] else 0)
+                        sizes.append(rec["size"])
+                        mtimes.append(mtime)
+                        ris.append(ri)
+                done += take
+    finally:
+        mft.KERNEL32.CloseHandle(h)
+    return names, parents, is_dir, sizes, mtimes, ris
+
+
 class NativeIndex:
     def __init__(self):
         self.names: list[str] = []
@@ -98,9 +182,7 @@ class NativeIndex:
 
     # -- 建索引 -----------------------------------------------------------
 
-    def scan(self, roots: list[str] | None = None,
-             drives: list[str] | None = None, progress=None) -> None:
-        t0 = time.perf_counter()
+    def _reset(self):
         self.names.clear()
         self.names_lower.clear()
         self.parents = array("i")
@@ -111,46 +193,68 @@ class NativeIndex:
         self._path_cache.clear()
         self.tomb = bytearray()
         self.rec_map = {}
-        self.mode = "traversal"
+        self.path_map = {}
+        self._name_low = None
+        self._path_low = None
+        self._ext_post = None
 
+    def scan(self, roots: list[str] | None = None,
+             drives: list[str] | None = None, progress=None) -> None:
+        t0 = time.perf_counter()
+        self._reset()
+        self.mode = "traversal"
         if roots:
             self.roots = [os.path.abspath(r) for r in roots]
         else:
             self.roots = [f"{l}:\\" for l in (drives or ready_drives())]
-
-        stack: list[tuple[str, int]] = []
+        jobs = []
         for root in self.roots:
             letter = root[0].upper() if len(root) > 1 and root[1] == ":" else ""
-            idx = self._add(root if root.endswith("\\") else root + "\\",
-                            -1, True, 0, 0, letter)
-            stack.append((root, idx))
-
-        dirs = 0
-        while stack:
-            dirpath, parent_idx = stack.pop()
-            dirs += 1
-            if progress and dirs % 2000 == 0:
-                progress(f"索引中… {len(self.names):,} 条目 / {dirs:,} 目录")
+            root_idx = self._add(root if root.endswith("\\") else root + "\\",
+                                 -1, True, 0, 0, letter)
             try:
-                it = os.scandir(dirpath)
+                it = os.scandir(root)
             except OSError:
                 continue
             with it:
                 for entry in it:
                     try:
                         symlink = entry.is_symlink()
-                        is_dir = entry.is_dir(follow_symlinks=False)
-                        if is_dir and (symlink or entry.is_junction()):
-                            continue  # 不穿越链接/联结，防环
+                        d = entry.is_dir(follow_symlinks=False)
+                        if d and (symlink or entry.is_junction()):
+                            continue
                         st = entry.stat(follow_symlinks=False)
-                        size = 0 if is_dir else st.st_size
-                        mtime = int(st.st_mtime)
                     except OSError:
                         continue
-                    letter = dirpath[0].upper() if len(dirpath) > 1 and dirpath[1] == ":" else ""
-                    idx = self._add(entry.name, parent_idx, is_dir, size, mtime, letter)
-                    if is_dir:
-                        stack.append((entry.path, idx))
+                    if d:
+                        g = self._add(entry.name, root_idx, True, 0, int(st.st_mtime), letter)
+                        jobs.append((entry.path, g, letter))
+                    else:
+                        self._add(entry.name, root_idx, False, st.st_size,
+                                  int(st.st_mtime), letter)
+        results = []
+        parallel = len(jobs) > 1 and not os.environ.get("SIFT_NO_PARALLEL")
+        if parallel:
+            from concurrent.futures import ProcessPoolExecutor
+            with ProcessPoolExecutor(max_workers=min(8, len(jobs))) as ex:
+                futs = [ex.submit(_scan_subtree, p) for p, _g, _l in jobs]
+                for i, fut in enumerate(futs):
+                    results.append(fut.result())
+                    if progress and (i + 1) % 8 == 0:
+                        progress(f"索引中… {i + 1}/{len(jobs)} 子树")
+        else:
+            for p, _g, _l in jobs:
+                results.append(_scan_subtree(p))
+        for (path, attach, letter), (names, parents, is_dir, sizes, mtimes) in zip(jobs, results):
+            off = len(self.names)
+            self.names.extend(names)
+            self.names_lower.extend(n.lower() for n in names)
+            self.parents.extend(attach if p == -1 else p + off for p in parents)
+            self.is_dir.extend(is_dir)
+            self.sizes.extend(sizes)
+            self.mtimes.extend(mtimes)
+            self.drive_of.extend([letter] * len(names))
+            self.tomb.extend(bytes(len(names)))
         self.entry_count = len(self.names)
         self.scan_seconds = time.perf_counter() - t0
 
@@ -194,44 +298,76 @@ class NativeIndex:
     def scan_mft(self, drives: list[str] | None = None, progress=None) -> None:
         t0 = time.perf_counter()
         mft.enable_volume_privileges()
-        self.names.clear()
-        self.names_lower.clear()
-        self.parents = array("i")
-        self.is_dir = bytearray()
-        self.sizes = array("q")
-        self.mtimes = array("q")
-        self.drive_of = []
-        self.tomb = bytearray()
-        self.rec_map = {}
-        self._path_cache.clear()
+        self._reset()
+        self.mode = "mft"
         self.roots = []
         letters = drives or ready_drives()
-        handles = {}
         root_by_letter = {}
+        jobs = []
         for letter in letters:
             h = mft.open_volume(letter)
-            handles[letter] = h
             vd = mft.volume_data(h)
+            runs = mft.mft_runs(h, vd)
+            mft.KERNEL32.CloseHandle(h)
             root_idx = self._add(f"{letter}:\\", -1, True, 0, 0, letter)
             self.rec_map[5] = root_idx
             root_by_letter[letter] = root_idx
             self.roots.append(f"{letter}:\\")
-            for ri, rec in mft.iter_mft(h, vd, progress):
-                if ri == 5 or ri < 16:
-                    continue          # 根已建；跳过元文件
-                mtime = (rec["mtime"] - mft.EPOCH_DIFF_100NS) // 10_000_000 if rec["mtime"] else 0
-                # 硬链接展开：每个 Win32 名字一条条目；父记录号暂存，扫完统一映射
-                for _ns, parent_rec, name in rec["names"]:
-                    if name.startswith("$"):
-                        continue
-                    idx = self._add(name, parent_rec, rec["is_dir"], rec["size"], mtime, letter)
-                    self.rec_map.setdefault(ri, idx)
-        for i in range(len(self.names)):
+            frs = vd.BytesPerFileRecordSegment
+            bpc = vd.BytesPerCluster
+            sector = vd.BytesPerSector
+            max_rec = vd.MftValidDataLength // frs
+            extents = []
+            acc = 0
+            for lcn, clusters in runs:
+                extents.append((acc, lcn, clusters))
+                acc += clusters * bpc // frs
+            nj = min(4, os.cpu_count() or 4)
+            per = max(1, acc // nj)
+            cur, cur_n, chunks = [], 0, []
+            for e in extents:
+                cur.append(e)
+                cur_n += e[2] * bpc // frs
+                if cur_n >= per:
+                    chunks.append(cur)
+                    cur, cur_n = [], 0
+            if cur:
+                chunks.append(cur)
+            for ch in chunks:
+                jobs.append((letter, ch, max_rec, frs, bpc, sector))
+        parallel = len(jobs) > 1 and not os.environ.get("SIFT_NO_PARALLEL")
+        results = []
+        if parallel:
+            from concurrent.futures import ProcessPoolExecutor
+            with ProcessPoolExecutor(max_workers=min(4, len(jobs))) as ex:
+                futs = [ex.submit(_mft_job, j) for j in jobs]
+                for i, fut in enumerate(futs):
+                    results.append(fut.result())
+                    if progress:
+                        progress(f"MFT 解析… {i + 1}/{len(futs)} 块")
+        else:
+            for j in jobs:
+                results.append(_mft_job(j))
+        for (letter, _ch, _mr, _f, _b, _s), block in zip(jobs, results):
+            names, parents, is_dir, sizes, mtimes, ris = block
+            off = len(self.names)
+            self.names.extend(names)
+            self.names_lower.extend(n.lower() for n in names)
+            self.parents.extend(parents)
+            self.is_dir.extend(is_dir)
+            self.sizes.extend(sizes)
+            self.mtimes.extend(mtimes)
+            self.drive_of.extend([letter] * len(names))
+            self.tomb.extend(bytes(len(names)))
+            rm = self.rec_map
+            for i, ri in enumerate(ris):
+                if ri not in rm:
+                    rm[ri] = off + i
+        for i in range(len(self.parents)):
             pr = self.parents[i]
             if pr >= 0:
                 self.parents[i] = self.rec_map.get(pr, root_by_letter.get(self.drive_of[i], 0))
-        self._mft_handles = handles
-        self.mode = "mft"
+        self._mft_handles = {}
         self.entry_count = len(self.names)
         self.scan_seconds = time.perf_counter() - t0
 
