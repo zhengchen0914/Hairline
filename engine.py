@@ -1,0 +1,250 @@
+"""engine.py — Sift 自主文件索引引擎（独立项目，不依赖任何外部搜索软件）。
+
+原理路线（Everything 的核心思想，自主实现）：
+- 阶段 1（本文件当前）：无管理员回退路径 —— os.scandir 遍历建内存索引，
+  父引用存储省内存，路径按需重建；支持关键词/后缀/盘符/结果内/正则/全词/排序/分页。
+- 阶段 2（路线）：NTFS MFT 直读（FSCTL_GET_NTFS_VOLUME_DATA + $MFT 数据 runs）
+  秒级建索引；USN 日志（FSCTL_READ_USN_JOURNAL）增量更新；需管理员。
+- 阶段 3（路线）：ReadDirectoryChangesW 变更监控（无管理员路径的实时性）、
+  索引持久化（ warm start ）。
+
+索引存储（父引用方案）：
+  names / names_lower / parents / is_dir / sizes / mtimes / drive_of
+  根条目 name 形如 "E:\\" 或 fixture 根路径，parent = -1。
+"""
+from __future__ import annotations
+
+import ctypes
+import os
+import re
+import string
+import time
+from array import array
+from dataclasses import dataclass
+from datetime import datetime
+
+__all__ = ["SearchSpec", "Result", "QueryResult", "NativeIndex", "ready_drives"]
+
+
+@dataclass
+class SearchSpec:
+    text: str = ""                    # 主关键词，空格分词 = AND
+    refine: str = ""                  # 结果内二次关键词
+    drives: list[str] | None = None   # None = 不限
+    exts: list[str] | None = None     # 小写无点后缀集合
+    files_only: bool = False
+    match_case: bool = False
+    match_path: bool = False
+    whole_word: bool = False
+    regex: bool = False
+    sort: str = "name-asc"            # name|path|size|date-modified + -asc/-desc
+    offset: int = 0
+    limit: int = 1000
+
+
+@dataclass
+class Result:
+    name: str
+    path: str
+    full_path: str
+    is_folder: bool
+    extension: str | None = None
+    size: int | None = None
+    date_modified: datetime | None = None
+
+
+@dataclass
+class QueryResult:
+    total_results: int
+    results: list[Result]
+    elapsed_ms: float = 0.0
+
+
+_KERNEL32 = ctypes.windll.kernel32
+
+
+def ready_drives() -> list[str]:
+    """固定盘 + 可移动盘（排除网络映射与光驱）。"""
+    out = []
+    for letter in string.ascii_uppercase:
+        root = f"{letter}:\\"
+        if _KERNEL32.GetDriveTypeW(root) in (2, 3) and os.path.exists(root):
+            out.append(letter)
+    return out
+
+
+class NativeIndex:
+    def __init__(self):
+        self.names: list[str] = []
+        self.names_lower: list[str] = []
+        self.parents = array("i")
+        self.is_dir = bytearray()
+        self.sizes = array("q")
+        self.mtimes = array("q")
+        self.drive_of: list[str] = []
+        self._path_cache: dict[int, tuple[str, str]] = {}
+        self.entry_count = 0
+        self.scan_seconds = 0.0
+        self.roots: list[str] = []
+
+    # -- 建索引 -----------------------------------------------------------
+
+    def scan(self, roots: list[str] | None = None,
+             drives: list[str] | None = None, progress=None) -> None:
+        t0 = time.perf_counter()
+        self.names.clear()
+        self.names_lower.clear()
+        self.parents = array("i")
+        self.is_dir = bytearray()
+        self.sizes = array("q")
+        self.mtimes = array("q")
+        self.drive_of = []
+        self._path_cache.clear()
+
+        if roots:
+            self.roots = [os.path.abspath(r) for r in roots]
+        else:
+            self.roots = [f"{l}:\\" for l in (drives or ready_drives())]
+
+        stack: list[tuple[str, int]] = []
+        for root in self.roots:
+            letter = root[0].upper() if len(root) > 1 and root[1] == ":" else ""
+            idx = self._add(root if root.endswith("\\") else root + "\\",
+                            -1, True, 0, 0, letter)
+            stack.append((root, idx))
+
+        dirs = 0
+        while stack:
+            dirpath, parent_idx = stack.pop()
+            dirs += 1
+            if progress and dirs % 2000 == 0:
+                progress(f"索引中… {len(self.names):,} 条目 / {dirs:,} 目录")
+            try:
+                it = os.scandir(dirpath)
+            except OSError:
+                continue
+            with it:
+                for entry in it:
+                    try:
+                        symlink = entry.is_symlink()
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                        if is_dir and (symlink or entry.is_junction()):
+                            continue  # 不穿越链接/联结，防环
+                        st = entry.stat(follow_symlinks=False)
+                        size = 0 if is_dir else st.st_size
+                        mtime = int(st.st_mtime)
+                    except OSError:
+                        continue
+                    letter = dirpath[0].upper() if len(dirpath) > 1 and dirpath[1] == ":" else ""
+                    idx = self._add(entry.name, parent_idx, is_dir, size, mtime, letter)
+                    if is_dir:
+                        stack.append((entry.path, idx))
+        self.entry_count = len(self.names)
+        self.scan_seconds = time.perf_counter() - t0
+
+    def _add(self, name, parent, is_dir, size, mtime, letter) -> int:
+        idx = len(self.names)
+        self.names.append(name)
+        self.names_lower.append(name.lower())
+        self.parents.append(parent)
+        self.is_dir.append(1 if is_dir else 0)
+        self.sizes.append(size)
+        self.mtimes.append(mtime)
+        self.drive_of.append(letter)
+        return idx
+
+    # -- 路径重建 -----------------------------------------------------------
+
+    def paths_of(self, idx: int) -> tuple[str, str]:
+        hit = self._path_cache.get(idx)
+        if hit:
+            return hit
+        chain = []
+        cur = idx
+        while cur >= 0:
+            chain.append(self.names[cur])
+            cur = self.parents[cur]
+        chain.reverse()
+        full = chain[0] + "\\".join(chain[1:])
+        path = full.rsplit("\\", 1)[0] if len(chain) > 1 else chain[0]
+        if len(self._path_cache) > 300_000:
+            self._path_cache.clear()
+        self._path_cache[idx] = (full, path)
+        return full, path
+
+    def info(self) -> str:
+        return f"Sift 自主索引 · {self.entry_count:,} 条目 · 建索引 {self.scan_seconds:.1f}s"
+
+    # -- 搜索 ---------------------------------------------------------------
+
+    def search(self, spec: SearchSpec) -> QueryResult:
+        t0 = time.perf_counter()
+        raw_words = spec.text.split() + spec.refine.split()
+        words = raw_words if spec.match_case else [w.lower() for w in raw_words]
+        exts = set(spec.exts) if spec.exts else None
+        drives = set(spec.drives) if spec.drives else None
+
+        patterns = None
+        if spec.regex:
+            flags = 0 if spec.match_case else re.IGNORECASE
+            try:
+                patterns = [re.compile(w, flags) for w in raw_words]
+            except re.error:
+                patterns = []
+        elif spec.whole_word:
+            flags = 0 if spec.match_case else re.IGNORECASE
+            patterns = [re.compile(r"\b" + re.escape(w) + r"\b", flags) for w in raw_words]
+
+        names = self.names if spec.match_case else self.names_lower
+        matched: list[int] = []
+        for i in range(len(names)):
+            if drives and self.drive_of[i] not in drives:
+                continue
+            if spec.files_only and self.is_dir[i]:
+                continue
+            name = names[i]
+            if exts is not None:
+                if self.is_dir[i] or "." not in name:
+                    continue
+                if name.rsplit(".", 1)[1] not in exts:
+                    continue
+            if patterns is not None or (words and spec.match_path):
+                target = name
+                if spec.match_path:
+                    target = self.paths_of(i)[0]
+                    if not spec.match_case:
+                        target = target.lower()
+                if patterns is not None:
+                    if not all(p.search(target) for p in patterns):
+                        continue
+                elif not all(w in target for w in words):
+                    continue
+            elif words and not all(w in name for w in words):
+                continue
+            matched.append(i)
+
+        base, _, desc = spec.sort.partition("-")
+        if base == "date":
+            base = "date-modified"
+        keys = {
+            "name": lambda i: self.names_lower[i],
+            "path": lambda i: self.paths_of(i)[0].lower(),
+            "size": lambda i: self.sizes[i],
+            "date-modified": lambda i: self.mtimes[i],
+        }
+        matched.sort(key=keys.get(base, keys["name"]), reverse=desc)
+
+        total = len(matched)
+        results = []
+        for i in matched[spec.offset:spec.offset + spec.limit]:
+            full, path = self.paths_of(i)
+            is_dir = bool(self.is_dir[i])
+            name = self.names[i]
+            ext = name.rsplit(".", 1)[1].lower() if (not is_dir and "." in name) else None
+            results.append(Result(
+                name=name, path=path, full_path=full, is_folder=is_dir,
+                extension=ext,
+                size=None if is_dir else self.sizes[i],
+                date_modified=datetime.fromtimestamp(self.mtimes[i]) if self.mtimes[i] else None,
+            ))
+        return QueryResult(total, results, (time.perf_counter() - t0) * 1000.0)
