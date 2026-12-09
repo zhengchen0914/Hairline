@@ -7,9 +7,27 @@
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| 1 | 无管理员回退：`os.scandir` 遍历建内存索引（父引用存储、路径按需重建） | ✅ 本轮 |
-| 2 | NTFS MFT 直读（`FSCTL_GET_NTFS_VOLUME_DATA` + `$MFT` 数据 runs）秒级建索引；USN 日志（`FSCTL_READ_USN_JOURNAL`）增量更新；需管理员 | 路线 |
-| 3 | `ReadDirectoryChangesW` 变更监控（无管理员路径实时性）；索引持久化 warm start | 路线 |
+| 1 | 无管理员回退：`os.scandir` 遍历建内存索引（父引用存储、路径按需重建） | ✅ |
+| 2 | NTFS MFT 直读（`FSCTL_GET_NTFS_VOLUME_DATA` + `$MFT` 数据 runs）秒级建索引 | ✅ 实测 C 盘 229 万条目 / 19.3s |
+| 2b | USN 日志增量（`FSCTL_READ_USN_JOURNAL`） | ⚠️ 本机环境受阻（见下），改由阶段 3 监控覆盖 |
+| 3 | `ReadDirectoryChangesW` 变更监控（两种模式通用、无需管理员）；索引持久化 warm start | 路线 |
+
+### MFT 实现要点（踩坑实录）
+
+- 硬链接：一条 MFT 记录多个 `$FILE_NAME`；**Win11 24H2 的 System32 硬链接名存放在
+  POSIX 命名空间(ns=0)**，只取 Win32 名会丢链接；按 (父,名) 去重后全展开
+- MFT 槽序不保证父记录先于子记录 → 两-pass：先存父记录号，扫完统一映射
+- 非 resident `$DATA` 的 runs 合计是 cluster 数，需乘 BytesPerCluster
+- ctypes marshalling：`GetCurrentProcess` 伪句柄必须 restype=HANDLE；
+  错误码用 `WinDLL(use_last_error=True)` + `ctypes.WinError` 保留 winerror
+- USN 需启用 SeManageVolumePrivilege（已实现 enable_volume_privileges）
+
+### USN 环境受阻记录
+
+本机（Win11 24H2）提权后 `FSCTL_QUERY_USN_JOURNAL`/`READ_USN_JOURNAL` 均返回
+ERROR_INVALID_FUNCTION(1)；已排除：句柄 share/flags/access 矩阵、输入缓冲、V0/V2 输出结构、
+FSCTL 编码暴破(0x900B0–0x900BF)、特权启用；同进程内 `fsutil usn queryjournal` 成功
+（journal 存在，最大记录版本 4）。原因未明，增量监控改走 ReadDirectoryChangesW。
 
 参考（原理学习，非代码依赖）：
 - [nfi.py — NTFS MFT 解析的 Python 实现](https://gist.github.com/UserUnknownFactor/465182a34594090246bda1f2e4a4724f)
