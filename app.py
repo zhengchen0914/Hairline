@@ -653,6 +653,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()  # frozen exe 的多进程子进程入口（否则子进程会重跑 GUI）
     if os.environ.get("SIFT_SELFTEST"):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         raise SystemExit(_selftest())
