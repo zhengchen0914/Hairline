@@ -94,6 +94,7 @@ class NativeIndex:
         self.mode = "traversal"
         self._monitor = None
         self.path_map: dict[str, int] = {}
+        self._path_lock = threading.Lock()
 
     # -- 建索引 -----------------------------------------------------------
 
@@ -345,6 +346,158 @@ class NativeIndex:
 
     # -- 搜索 ---------------------------------------------------------------
 
+    # -- 加速搜索：全盘 blob + C 级 find/regex + 偏移反查 ----------------------
+
+    def _build_name_blobs(self):
+        if getattr(self, "_name_low", None) is not None:
+            return
+        off = array("q")
+        off_s = array("q")
+        low = bytearray()
+        orig = bytearray()
+        acc = 0
+        for n, nl in zip(self.names, self.names_lower):
+            off.append(len(low))
+            off_s.append(acc)
+            acc += len(nl) + 1
+            low += nl.encode("utf-8", "surrogatepass") + b"\n"
+            orig += n.encode("utf-8", "surrogatepass") + b"\n"
+        self._off = off
+        self._off_s = off_s
+        self._name_low = bytes(low)
+        self._name_orig = bytes(orig)
+        self._name_low_s = None
+        self._name_orig_s = None
+
+    def _build_path_blobs(self):
+        with self._path_lock:
+            if getattr(self, "_path_low", None) is not None:
+                return
+            off = array("q")
+            off_s = array("q")
+            low = bytearray()
+            orig = bytearray()
+            acc = 0
+            for i in range(len(self.names)):
+                full = self.paths_of(i)[0]
+                off.append(len(low))
+                off_s.append(acc)
+                acc += len(full) + 1
+                low += full.lower().encode("utf-8", "surrogatepass") + b"\n"
+                orig += full.encode("utf-8", "surrogatepass") + b"\n"
+            self._poff = off
+            self._poff_s = off_s
+            self._path_low = bytes(low)
+            self._path_orig = bytes(orig)
+            self._path_low_s = None
+            self._path_orig_s = None
+
+    def _postings(self):
+        if getattr(self, "_ext_post", None) is not None:
+            return
+        ext_post = {}
+        drv_post = {}
+        for i in range(len(self.names)):
+            if self.tomb[i]:
+                continue
+            drv_post.setdefault(self.drive_of[i], []).append(i)
+            if not self.is_dir[i]:
+                n = self.names_lower[i]
+                if "." in n:
+                    ext_post.setdefault(n.rsplit(".", 1)[1], []).append(i)
+        self._ext_post = ext_post
+        self._drv_post = drv_post
+
+    def prebuild(self):
+        """启动时预建名字 blob 与倒排表；路径 blob 后台预建（不阻塞首搜）。"""
+        self._build_name_blobs()
+        self._postings()
+        threading.Thread(target=self._build_path_blobs, daemon=True,
+                         name="hairline-pathblob").start()
+
+    @staticmethod
+    def _longest_literal(pat: str) -> str:
+        """提取正则中最长字面串（用于预过滤候选）。"""
+        best = cur = ""
+        i = 0
+        meta = set("^$.*+?[](){}|")
+        while i < len(pat):
+            c = pat[i]
+            if c == "\\" and i + 1 < len(pat):
+                nxt = pat[i + 1]
+                cur = "" if nxt in "dDsSwWbBAnZ" else cur + nxt
+                i += 2
+                continue
+            cur = "" if c in meta else cur + c
+            if len(cur) > len(best):
+                best = cur
+            i += 1
+        return best
+
+    def _candidates(self, word: str, spec: SearchSpec) -> set:
+        from bisect import bisect_right
+        if spec.match_path:
+            self._build_path_blobs()
+            off = self._poff
+            blob = self._path_orig if spec.match_case else self._path_low
+            sattr = "_path_orig_s" if spec.match_case else "_path_low_s"
+        else:
+            self._build_name_blobs()
+            off = self._off
+            blob = self._name_orig if spec.match_case else self._name_low
+            sattr = "_name_orig_s" if spec.match_case else "_name_low_s"
+        out = set()
+        if spec.whole_word:
+            # 先子串定位候选，再逐候选验证词边界（避免全 blob 正则扫描）
+            wb = word.encode("utf-8", "surrogatepass")
+            pos = blob.find(wb)
+            cands = set()
+            while pos != -1:
+                cands.add(bisect_right(off, pos) - 1)
+                pos = blob.find(wb, pos + 1)
+            flags = 0 if spec.match_case else re.IGNORECASE
+            rx = re.compile(r"\b" + re.escape(word) + r"\b", flags)
+            for i in cands:
+                target = self.paths_of(i)[0] if spec.match_path else self.names[i]
+                if not spec.match_case:
+                    target = target.lower()
+                if rx.search(target):
+                    out.add(i)
+            return out
+        if spec.regex:
+            flags = (0 if spec.match_case else re.IGNORECASE) | re.MULTILINE
+            try:
+                rx = re.compile(word, flags)
+            except re.error:
+                return out
+            lit = self._longest_literal(word)
+            if len(lit) >= 3:
+                # 字面量预过滤：子串定位候选后逐候选验证正则（毫秒级）
+                lb = lit if spec.match_case else lit.lower()
+                wb = lb.encode("utf-8", "surrogatepass")
+                pos = blob.find(wb)
+                while pos != -1:
+                    i = bisect_right(off, pos) - 1
+                    target = self.paths_of(i)[0] if spec.match_path else self.names[i]
+                    if rx.search(target):
+                        out.add(i)
+                    pos = blob.find(wb, pos + 1)
+                return out
+            s = getattr(self, sattr)
+            if s is None:
+                s = blob.decode("utf-8", "surrogatepass")
+                setattr(self, sattr, s)
+            off_s = self._poff_s if spec.match_path else self._off_s
+            for m in rx.finditer(s):
+                out.add(bisect_right(off_s, m.start()) - 1)
+        else:
+            wb = word.encode("utf-8", "surrogatepass")
+            pos = blob.find(wb)
+            while pos != -1:
+                out.add(bisect_right(off, pos) - 1)
+                pos = blob.find(wb, pos + 1)
+        return out
+
     def search(self, spec: SearchSpec) -> QueryResult:
         t0 = time.perf_counter()
         raw_words = spec.text.split() + spec.refine.split()
@@ -352,46 +505,39 @@ class NativeIndex:
         exts = set(spec.exts) if spec.exts else None
         drives = set(spec.drives) if spec.drives else None
 
-        patterns = None
-        if spec.regex:
-            flags = 0 if spec.match_case else re.IGNORECASE
-            try:
-                patterns = [re.compile(w, flags) for w in raw_words]
-            except re.error:
-                patterns = []
-        elif spec.whole_word:
-            flags = 0 if spec.match_case else re.IGNORECASE
-            patterns = [re.compile(r"\b" + re.escape(w) + r"\b", flags) for w in raw_words]
+        if words:
+            cands = None
+            for w in words:
+                c = self._candidates(w, spec)
+                cands = c if cands is None else (cands & c)
+                if not cands:
+                    break
+            matched = list(cands) if cands else []
+        else:
+            self._postings()
+            if exts is not None and len(exts) == 1:
+                matched = list(self._ext_post.get(next(iter(exts)), []))
+            elif drives is not None and len(drives) == 1:
+                matched = list(self._drv_post.get(next(iter(drives)), []))
+            else:
+                matched = [i for i in range(len(self.names)) if not self.tomb[i]]
 
-        names = self.names if spec.match_case else self.names_lower
-        matched: list[int] = []
-        for i in range(len(names)):
+        filtered = []
+        for i in matched:
             if self.tomb[i]:
                 continue
             if drives and self.drive_of[i] not in drives:
                 continue
             if spec.files_only and self.is_dir[i]:
                 continue
-            name = names[i]
             if exts is not None:
-                if self.is_dir[i] or "." not in name:
+                if self.is_dir[i]:
                     continue
-                if name.rsplit(".", 1)[1] not in exts:
+                n = self.names_lower[i]
+                if "." not in n or n.rsplit(".", 1)[1] not in exts:
                     continue
-            if patterns is not None or (words and spec.match_path):
-                target = name
-                if spec.match_path:
-                    target = self.paths_of(i)[0]
-                    if not spec.match_case:
-                        target = target.lower()
-                if patterns is not None:
-                    if not all(p.search(target) for p in patterns):
-                        continue
-                elif not all(w in target for w in words):
-                    continue
-            elif words and not all(w in name for w in words):
-                continue
-            matched.append(i)
+            filtered.append(i)
+        matched = filtered
 
         base, _, desc = spec.sort.partition("-")
         if base == "date":

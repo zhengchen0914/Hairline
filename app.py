@@ -162,6 +162,8 @@ class SearchWorker(QThread):
             if not os.environ.get("SIFT_NO_WATCH"):
                 self._watcher = watcher.DirectoryWatcher(self.index)
                 self._watcher.start()
+            self.index_progress.emit("建立搜索加速结构…")
+            self.index.prebuild()
             self.index_progress.emit(self.index.info())
         except Exception as e:
             self.query_done.emit(-1, {"error": e, "result": None})
