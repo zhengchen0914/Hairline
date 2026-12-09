@@ -49,6 +49,15 @@ def main() -> int:
         new = f"{a}.{b}.{c}"
 
     (ROOT / "version.py").write_text(f'__version__ = "{new}"\n', encoding="utf-8")
+    vi = ROOT / "design" / "version_info.txt"
+    if vi.exists():
+        t = vi.read_text(encoding="utf-8")
+        tup = ", ".join(new.split(".") + ["0"])
+        t = re.sub(r"filevers=\([\d, ]+\)", f"filevers=({tup})", t)
+        t = re.sub(r"prodvers=\([\d, ]+\)", f"prodvers=({tup})", t)
+        t = re.sub(r"u'FileVersion', u'[\d.]+'", f"u'FileVersion', u'{new}.0'", t)
+        t = re.sub(r"u'ProductVersion', u'[\d.]+'", f"u'ProductVersion', u'{new}.0'", t)
+        vi.write_text(t, encoding="utf-8")
     git("add", "-A")
     subj = message or f"Hairline v{new}"
     git("commit", "-m", subj)
