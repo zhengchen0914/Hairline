@@ -117,14 +117,29 @@ class _Conn:
         return resp.get("data")
 
 
+def pipe_name_for(drives: list[str] | None) -> str:
+    """按盘集合生成管道名：不同配置的守护进程互不顶替。
+
+    若固定同一个管道名，先前以 E 盘启动的服务会「冒充」后启动的全盘客户端，
+    让它拿到错误的索引范围。
+    """
+    env = os.environ.get("HAIRLINE_PIPE")
+    if env:
+        return env
+    if not drives:
+        return "hairline-search"
+    letters = "".join(sorted({d.upper()[:1] for d in drives if d}))
+    return f"hairline-search-{letters.lower()}" if letters else "hairline-search"
+
+
 class DaemonBackend:
     name = "daemon"
 
     def __init__(self, drives: list[str] | None = None, pipe: str | None = None,
                  mode: str | None = None, autostart: bool = True):
-        self.pipe_name = pipe or os.environ.get("HAIRLINE_PIPE", "hairline-search")
-        self.pipe_path = default_pipe(self.pipe_name)
         self.drives = [d.upper() for d in (drives or [])]
+        self.pipe_name = pipe or pipe_name_for(self.drives)
+        self.pipe_path = default_pipe(self.pipe_name)
         self.mode = mode
         self.roots: list[str] = []
         self.scan_seconds = 0.0
