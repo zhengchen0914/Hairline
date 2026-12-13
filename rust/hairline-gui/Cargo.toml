@@ -1,0 +1,15 @@
+[package]
+name = "hairline-gui"
+version = "0.1.0"
+edition = "2021"
+description = "Hairline 桌面搜索（C 阶段：Rust + egui 界面）"
+
+[[bin]]
+name = "hairline-gui"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "wayland"] }
+egui = "0.29"
+hairline-core = { path = "../hairline-core" }
+serde_json = "1"

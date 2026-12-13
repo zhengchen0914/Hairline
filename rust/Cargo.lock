@@ -940,6 +940,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hairline-gui"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "hairline-core",
+ "serde_json",
+]
+
+[[package]]
 name = "hairline-gui-spike"
 version = "0.1.0"
 dependencies = [
