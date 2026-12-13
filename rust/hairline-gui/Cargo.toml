@@ -1,6 +1,6 @@
 [package]
 name = "hairline-gui"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 description = "Hairline 桌面搜索（C 阶段：Rust + egui 界面）"
 

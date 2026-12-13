@@ -1,3 +1,6 @@
+// GUI 子系统：双击不分配控制台窗口（调试日志仍可在重定向 stderr 时捕获）。
+#![windows_subsystem = "windows"]
+
 //! Hairline 主程序（C 阶段）：Rust + egui 界面，直连 hairline-core。
 
 mod app;
