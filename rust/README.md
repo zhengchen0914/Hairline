@@ -42,6 +42,29 @@ Copy-Item .\target\release\hairline_core.dll ..\hairline_core.pyd -Force
 
 实测 329 万条目：索引 **224 MB**，load **0.09s**，选择性搜索 **3–5 ms**。
 
+## 扫描器（已搬进 Rust）
+
+| 模式 | Python | Rust | 说明 |
+|---|---|---|---|
+| MFT 直读（C 盘，229 万条） | 12.99 s | **3.39 s**（3.8×） | 分块读取 + 8 线程解析 + 批量灌入 |
+| 目录遍历（E 盘，60 万条） | 1.53 s | **1.15 s** | Python 版已用多进程，Rust 目前单线程 |
+
+**同一份数据不再经 Python 往返**：`Index.scan_mft()` / `scan_traversal()` 在 Rust 内建好索引，
+调用期间释放 GIL（`py.allow_threads`），可传进度回调。
+
+### MFT 路径正确性（比 Python 版更准）
+
+全集比对（C 盘）：
+
+| 项 | 结果 |
+|---|---|
+| 仅 Rust 有的路径 | 35,828 条，抽样 **199/200 ~ 500/500 真实存在** |
+| 仅 Python 有的路径 | 10,275 条，抽样 **0/200 存在**（全是假路径） |
+
+根因：Python 版按 `$` 前缀跳过名字，把 `$RECYCLE.BIN`、`$WinREAgent` 这类**合法目录**也跳了，
+其子项因父记录缺失被回退挂到根目录 → 造出 `C:\msdt.exe` 之类不存在的路径。
+Rust 版只跳过 `rec_no < 16` 的真正元文件，不再按名字前缀过滤。
+
 ## 已知差异 / 限制
 
 - **畸形文件名**：`\udcXX` 孤立代理字符（NTFS 中的非法 UTF-16 名）无法用 UTF-8 表示，
@@ -58,12 +81,12 @@ Copy-Item .\target\release\hairline_core.dll ..\hairline_core.pyd -Force
 |---|---|
 | `test_rust_parity.py` | 与 Python 内核逐条对齐（14 类查询），`--all` 跑全盘 |
 | `test_rust_persist.py` | save/load 往返 + 新进程独立内存测量 |
+| `test_rust_scan.py` | 扫描器对比（遍历默认 / `--mft` 需管理员，全集比对 + 存在性裁决） |
 
-全盘（3,292,407 条目）14/14 查询结果与 Python 完全一致。
+全盘（3,292,407 条目）14/14 查询结果与 Python 完全一致；MFT 扫描 3.8× 且路径更完整。
 
 ## 待办（A 阶段剩余）
 
-- [ ] 扫描器搬进 Rust（当前仍由 Python 扫描后灌入，冷启动仍受 Python 限制）
-- [ ] MFT 直读搬进 Rust（预期 13.1 s → 4–6 s）
+- [ ] 遍历扫器多线程化（当前单线程 1.15 s，Python 多进程 1.53 s，还有余量）
 - [ ] 监控（RDW）搬进 Rust 并暴露增量接口
 - [ ] 界面上线开关：`HL_ENGINE=rust` 走新内核，保留 Python 回退

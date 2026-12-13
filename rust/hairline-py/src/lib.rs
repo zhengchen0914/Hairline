@@ -77,6 +77,53 @@ impl Index {
         self.inner.mode = mode;
     }
 
+    /// 目录遍历扫描（无需管理员）。progress 可选：可调用对象，接收状态字符串。
+    #[pyo3(signature = (roots, progress=None))]
+    fn scan_traversal(
+        &mut self,
+        py: Python<'_>,
+        roots: Vec<String>,
+        progress: Option<Py<PyAny>>,
+    ) -> PyResult<()> {
+        let res = py.allow_threads(|| {
+            hl::scan_traversal(&roots, |msg| {
+                if let Some(cb) = &progress {
+                    Python::with_gil(|py| {
+                        let _ = cb.call1(py, (msg,));
+                    });
+                }
+            })
+        });
+        self.inner = res.map_err(to_pyerr)?;
+        Ok(())
+    }
+
+    /// MFT 直读扫描（需要管理员）。失败时返回错误，调用方可回退遍历。
+    #[pyo3(signature = (drives, progress=None))]
+    fn scan_mft(
+        &mut self,
+        py: Python<'_>,
+        drives: Vec<String>,
+        progress: Option<Py<PyAny>>,
+    ) -> PyResult<()> {
+        let letters: Vec<char> = drives
+            .iter()
+            .filter_map(|d| d.chars().next())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        let res = py.allow_threads(|| {
+            hl::scan_mft(&letters, |msg| {
+                if let Some(cb) = &progress {
+                    Python::with_gil(|py| {
+                        let _ = cb.call1(py, (msg,));
+                    });
+                }
+            })
+        });
+        self.inner = res.map_err(to_pyerr)?;
+        Ok(())
+    }
+
     /// 执行查询：入参/出参都是 JSON，对应 hl::Query / hl::SearchResult。
     fn search_json(&self, q_json: &str) -> PyResult<String> {
         let q: hl::Query = serde_json::from_str(q_json).map_err(|e| to_pyerr(e.to_string()))?;
@@ -121,5 +168,23 @@ impl Index {
 fn hairline_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Index>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add_function(wrap_pyfunction!(is_admin, m)?)?;
+    m.add_function(wrap_pyfunction!(ready_drives, m)?)?;
+    m.add_function(wrap_pyfunction!(enable_privileges, m)?)?;
     Ok(())
+}
+
+#[pyfunction]
+fn is_admin() -> bool {
+    hl::is_admin()
+}
+
+#[pyfunction]
+fn ready_drives() -> Vec<String> {
+    hl::ready_drives().iter().map(|c| c.to_string()).collect()
+}
+
+#[pyfunction]
+fn enable_privileges() -> bool {
+    hl::enable_volume_privileges()
 }

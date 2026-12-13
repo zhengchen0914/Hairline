@@ -8,3 +8,8 @@ rust/target/
 *.pyd
 *.hlid
 
+
+# 提权测试产物
+.mft_*.json
+.mft_*.txt
+

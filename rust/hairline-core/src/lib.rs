@@ -23,6 +23,9 @@ use serde::{Deserialize, Serialize};
 mod persist;
 pub use persist::{load, save};
 
+mod scan;
+pub use scan::{enable_volume_privileges, is_admin, ready_drives, scan_mft, scan_traversal};
+
 pub const FLAG_DIR: u8 = 1;
 pub const FLAG_TOMB: u8 = 2;
 
@@ -291,6 +294,11 @@ impl Index {
 
     pub fn set_tomb(&mut self, i: u32) {
         self.flags[i as usize] |= FLAG_TOMB;
+    }
+
+    /// 改写父下标（MFT 两-pass 父链映射用）。
+    pub fn set_parent(&mut self, i: u32, parent: u32) {
+        self.parent[i as usize] = parent as i32;
     }
 
     #[inline]
