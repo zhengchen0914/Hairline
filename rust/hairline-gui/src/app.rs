@@ -119,12 +119,18 @@ impl App {
         let count = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = channel();
         let roots: Vec<String> = drives.iter().map(|d| format!("{}:\\", d)).collect();
+        let drives_for_scan = drives.clone();
         let c2 = Arc::clone(&count);
         std::thread::spawn(move || {
-            // 进度：core 的 callback 只给文本，这里只用真实耗时展示，不做假计数
-            let res = hl::scan_traversal(&roots, |_msg| {
-                let _ = &c2;
-            });
+            // 与 Qt 版一致：管理员优先 MFT（更全更快），失败回退遍历
+            let res = if hl::is_admin() {
+                hl::scan_mft(&drives_for_scan, |_msg| {
+                    let _ = &c2;
+                })
+                .or_else(|_| hl::scan_traversal(&roots, |_msg| { let _ = &c2; }))
+            } else {
+                hl::scan_traversal(&roots, |_msg| { let _ = &c2; })
+            };
             match res {
                 Ok(i) => {
                     // 扫描结束后再做一次精确计数
@@ -360,6 +366,11 @@ impl App {
                 Ok(Ok(idx)) => {
                     let n = idx.len();
                     let secs = started.elapsed().as_secs_f64();
+                    eprintln!(
+                        "SCAN_DONE mode={} entries={} secs={:.2} indexMB={}",
+                        if idx.mode == 1 { "mft" } else { "traversal" },
+                        n, secs, idx.stats().total_bytes / 1048576
+                    );
                     self.engine = Engine::Ready(Arc::new(idx));
                     self.flash(format!("索引就绪：{n} 条，{secs:.1} 秒"));
                     self.run_query();
