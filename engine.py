@@ -648,7 +648,9 @@ class NativeIndex:
                 cands = c if cands is None else (cands & c)
                 if not cands:
                     break
-            matched = list(cands) if cands else []
+            # 排序保证确定性：set 的迭代顺序随 hash 变化，会让同名并列项的
+            # 排序结果不可复现（Rust 内核按条目下标序，结果确定）
+            matched = sorted(cands) if cands else []
         else:
             self._postings()
             if exts is not None and len(exts) == 1:
@@ -684,7 +686,8 @@ class NativeIndex:
             "size": lambda i: self.sizes[i],
             "date-modified": lambda i: self.mtimes[i],
         }
-        matched.sort(key=keys.get(base, keys["name"]), reverse=desc)
+        # 注意：desc 是 "asc"/"desc" 字符串，必须显式比较（否则非空即真 → 永远反向）
+        matched.sort(key=keys.get(base, keys["name"]), reverse=(desc == "desc"))
 
         total = len(matched)
         results = []
