@@ -23,3 +23,8 @@ rust/target/
 .c*_shot*.png
 .tray*.png
 
+
+.rel_*
+.gui_*.log
+.standalone_test/
+
