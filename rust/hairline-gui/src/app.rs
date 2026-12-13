@@ -9,7 +9,7 @@
 //! - 索引在后台线程建，界面先显示"索引中"，不阻塞首帧
 //! - 所有颜色/字号来自 `theme`，不硬编码
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
@@ -68,7 +68,15 @@ pub struct App {
     hits: Vec<hl::Hit>,
     total: usize,
     query_ms: f64,
-    selected: Option<usize>,
+    selected: BTreeSet<usize>,
+    /// Shift 连选的锚点
+    anchor: Option<usize>,
+    /// Ctrl+F 后置位：下一帧把焦点交给搜索框
+    focus_search: bool,
+    /// 搜索框 widget id（用于判断焦点，避免 Enter 冲突）
+    search_id: Option<egui::Id>,
+    /// 键盘移动选中后需要滚动到该行
+    scroll_to_row: Option<usize>,
 
     boot: Instant,
     first_frame_logged: bool,
@@ -96,17 +104,14 @@ impl App {
         let roots: Vec<String> = drives.iter().map(|d| format!("{}:\\", d)).collect();
         let c2 = Arc::clone(&count);
         std::thread::spawn(move || {
-            let mut idx: Option<hl::Index> = None;
-            let mut last = 0usize;
             // 进度：core 的 callback 只给文本，这里只用真实耗时展示，不做假计数
             let res = hl::scan_traversal(&roots, |_msg| {
                 let _ = &c2;
             });
             match res {
-                Ok(mut i) => {
+                Ok(i) => {
                     // 扫描结束后再做一次精确计数
                     c2.store(i.len(), Ordering::Relaxed);
-                    let _ = i;
                     let _ = tx.send(Ok(i));
                 }
                 Err(e) => {
@@ -133,7 +138,11 @@ impl App {
             hits: Vec::new(),
             total: 0,
             query_ms: 0.0,
-            selected: None,
+            selected: BTreeSet::new(),
+            anchor: None,
+            focus_search: false,
+            search_id: None,
+            scroll_to_row: None,
             boot,
             first_frame_logged: false,
             status_msg: String::new(),
@@ -160,7 +169,11 @@ impl App {
             hits: Vec::new(),
             total: 0,
             query_ms: 0.0,
-            selected: None,
+            selected: BTreeSet::new(),
+            anchor: None,
+            focus_search: false,
+            search_id: None,
+            scroll_to_row: None,
             boot,
             first_frame_logged: false,
             status_msg: String::new(),
@@ -246,7 +259,7 @@ impl App {
             if v.is_empty() {
                 self.hits.clear();
                 self.total = 0;
-                self.selected = None;
+                self.selected.clear();
                 self.query_ms = 0.0;
                 return;
             }
@@ -264,7 +277,7 @@ impl App {
         {
             self.hits.clear();
             self.total = 0;
-            self.selected = None;
+            self.selected.clear();
             self.query_ms = 0.0;
             return;
         }
@@ -275,7 +288,8 @@ impl App {
                 self.total = r.total;
                 self.hits = r.hits;
                 self.query_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                self.selected = None;
+                self.selected.clear();
+                self.anchor = None;
             }
             Err(e) => self.flash(format!("查询失败：{e}")),
         }
@@ -284,6 +298,35 @@ impl App {
     fn flash(&mut self, msg: String) {
         self.status_msg = msg;
         self.status_until = Some(Instant::now() + std::time::Duration::from_secs(6));
+    }
+
+    /// 导出已加载结果为 CSV（UTF-8 BOM，Excel 可直接打开）。
+    fn export_csv(&mut self) {
+        if self.hits.is_empty() {
+            self.flash("没有可导出的结果".into());
+            return;
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let default_name = format!("hairline_{}.csv", stamp);
+        let picked = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("CSV 文件", &["csv"])
+            .save_file();
+        let Some(path) = picked else {
+            return; // 用户取消
+        };
+        let out = build_csv(&self.hits);
+        match std::fs::write(&path, out.as_bytes()) {
+            Ok(_) => self.flash(format!(
+                "已导出 {} 条 → {}",
+                self.hits.len(),
+                path.display()
+            )),
+            Err(e) => self.flash(format!("导出失败：{e}")),
+        }
     }
 
     fn poll_scan(&mut self, ctx: &egui::Context) {
@@ -321,9 +364,57 @@ impl eframe::App for App {
         }
         self.poll_scan(ctx);
 
-        // 快捷键：F5 刷新索引查询
-        if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
+        // 快捷键：Ctrl+F 聚焦搜索、F5 刷新、Esc 清除选中、↑↓ 移动选中、Enter 打开
+        let (ctrl_f, ctrl_e, f5, esc, enter, up, down, search_focused) = ctx.input(|i| {
+            (
+                i.modifiers.command && i.key_pressed(egui::Key::F),
+                i.modifiers.command && i.key_pressed(egui::Key::E),
+                i.key_pressed(egui::Key::F5),
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.focused,
+            )
+        });
+        if ctrl_e {
+            self.export_csv();
+        }
+        // 焦点是否在搜索框上（搜索框有自己的文本 id，这里用 memory 查询更稳）
+        let in_search = self
+            .search_id
+            .map(|id| ctx.memory(|m| m.has_focus(id)))
+            .unwrap_or(search_focused);
+        if ctrl_f {
+            self.focus_search = true;
+        }
+        if f5 {
             self.run_query();
+        }
+        if esc {
+            self.selected.clear();
+            self.anchor = None;
+        }
+        if !self.hits.is_empty() && !in_search {
+            let cur = self.selected.iter().next_back().copied();
+            if down || up {
+                let next = match (cur, down) {
+                    (None, _) => 0,
+                    (Some(c), true) => (c + 1).min(self.hits.len() - 1),
+                    (Some(c), false) => c.saturating_sub(1),
+                };
+                self.selected.clear();
+                self.selected.insert(next);
+                self.anchor = Some(next);
+                self.scroll_to_row = Some(next);
+            }
+            if enter && self.hits.len() > 0 {
+                if let Some(&i) = self.selected.iter().next() {
+                    if let Some(h) = self.hits.get(i) {
+                        open_path(&h.full_path);
+                    }
+                }
+            }
         }
 
         egui::TopBottomPanel::top("search_panel")
@@ -354,6 +445,11 @@ impl App {
                 .margin(egui::vec2(12.0, 9.0))
                 .vertical_align(egui::Align::Center),
         );
+        self.search_id = Some(resp.id);
+        if self.focus_search {
+            resp.request_focus();
+            self.focus_search = false;
+        }
         if resp.changed() {
             changed = true;
         }
@@ -501,6 +597,15 @@ impl App {
                     self.limit += PAGE;
                     self.run_query();
                 }
+                if ui
+                    .add_enabled(
+                        !self.hits.is_empty(),
+                        egui::Button::new(RichText::new("导出 CSV…").size(12.0)),
+                    )
+                    .clicked()
+                {
+                    self.export_csv();
+                }
                 if let Some(until) = self.status_until {
                     if Instant::now() < until && !self.status_msg.is_empty() {
                         ui.label(
@@ -518,6 +623,7 @@ impl App {
     // ---------- 中间：结果表 ----------
     fn ui_table(&mut self, ui: &mut egui::Ui) {
         let avail = ui.available_width();
+        let mut export_req = false;
 
         // 响应式列宽：固定列给像素，名称/路径按剩余比例分（150% 缩放不再溢出）
         let size_w = 88.0;
@@ -608,6 +714,16 @@ impl App {
             })
             .show(ui, |ui| {
                 let n = self.hits.len();
+                let scroll_target = self.scroll_to_row.take();
+                if let Some(r) = scroll_target {
+                    ui.scroll_to_rect(
+                        egui::Rect::from_min_size(
+                            egui::pos2(ui.min_rect().left(), ui.min_rect().top() + r as f32 * t::ROW_H),
+                            egui::vec2(ui.available_width(), t::ROW_H),
+                        ),
+                        Some(egui::Align::Center),
+                    );
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show_rows(ui, t::ROW_H, n, |ui, range| {
@@ -617,7 +733,7 @@ impl App {
                                 egui::vec2(ui.available_width(), t::ROW_H),
                                 Sense::click(),
                             );
-                            let selected = self.selected == Some(row);
+                            let selected = self.selected.contains(&row);
                             if selected {
                                 ui.painter().rect_filled(rect, 0.0, t::ACCENT_SOFT);
                             } else if resp.hovered() {
@@ -669,23 +785,66 @@ impl App {
                             paint(ui, x, y, widths[3] - 8.0, &hit.path, f, t::TEXT_WEAK);
 
                             if resp.clicked() {
-                                self.selected = Some(row);
+                                let mods = ui.input(|i| i.modifiers);
+                                if mods.shift && self.anchor.is_some() {
+                                    let a = self.anchor.unwrap_or(row);
+                                    let (lo, hi) = if a <= row { (a, row) } else { (row, a) };
+                                    self.selected.clear();
+                                    for i in lo..=hi {
+                                        self.selected.insert(i);
+                                    }
+                                } else if mods.command || mods.ctrl {
+                                    if !self.selected.insert(row) {
+                                        self.selected.remove(&row);
+                                    }
+                                    self.anchor = Some(row);
+                                } else {
+                                    self.selected.clear();
+                                    self.selected.insert(row);
+                                    self.anchor = Some(row);
+                                }
                             }
                             if resp.double_clicked() {
                                 open_path(&hit.full_path);
                             }
                             let full = hit.full_path.clone();
+                            // 右键菜单作用于整个选中集（右键未选中行时先把它设为选中）
+                            let mut targets: Vec<String> = if self.selected.contains(&row)
+                                && !self.selected.is_empty()
+                            {
+                                self.selected
+                                    .iter()
+                                    .filter_map(|&i| self.hits.get(i).map(|h| h.full_path.clone()))
+                                    .collect()
+                            } else {
+                                vec![full.clone()]
+                            };
+                            if targets.is_empty() {
+                                targets.push(full.clone());
+                            }
+                            let n_sel = targets.len();
                             resp.context_menu(|ui| {
-                                if ui.button("打开").clicked() {
-                                    open_path(&full);
+                                let suffix = if n_sel > 1 {
+                                    format!("（{n_sel} 项）")
+                                } else {
+                                    String::new()
+                                };
+                                if ui.button(format!("打开{suffix}")).clicked() {
+                                    for p in targets.iter().take(10) {
+                                        open_path(p);
+                                    }
                                     ui.close_menu();
                                 }
                                 if ui.button("打开所在文件夹并选中").clicked() {
                                     select_in_explorer(&full);
                                     ui.close_menu();
                                 }
-                                if ui.button("复制完整路径").clicked() {
-                                    ui.output_mut(|o| o.copied_text = full.clone());
+                                if ui.button(format!("复制完整路径{suffix}")).clicked() {
+                                    ui.output_mut(|o| o.copied_text = targets.join("\n"));
+                                    ui.close_menu();
+                                }
+                                if ui.button("导出为 CSV…").clicked() {
+                                    export_req = true;
                                     ui.close_menu();
                                 }
                             });
@@ -711,6 +870,10 @@ impl App {
                         }
                     });
             });
+
+        if export_req {
+            self.export_csv();
+        }
     }
 }
 
@@ -832,6 +995,108 @@ fn fmt_time(ts: i64) -> String {
     )
 }
 
+/// CSV 用的完整时间（含秒）
+fn fmt_time_secs(ts: i64) -> String {
+    let secs = (ts + 8 * 3600).max(0) as u64;
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    let (y, m, d) = civil_from_days(days as i64);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        y,
+        m,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// CSV 字段转义：含逗号/引号/换行时用双引号包裹，内部引号翻倍
+fn csv_field(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// 生成 CSV 文本（含 BOM，Excel 直接打开不乱码）。
+fn build_csv(hits: &[hl::Hit]) -> String {
+    let mut out = String::from("\u{feff}名称,完整路径,所在路径,类型,大小(字节),修改时间\r\n");
+    for h in hits {
+        let kind = if h.is_folder { "文件夹" } else { "文件" };
+        let size = h.size.map(|s| s.to_string()).unwrap_or_default();
+        let mtime = h.date_modified.map(fmt_time_secs).unwrap_or_default();
+        out.push_str(&format!(
+            "{},{},{},{},{},{}\r\n",
+            csv_field(&h.name),
+            csv_field(&h.full_path),
+            csv_field(&h.path),
+            csv_field(kind),
+            size,
+            csv_field(&mtime)
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(name: &str, full: &str, path: &str, is_dir: bool, size: Option<i64>) -> hl::Hit {
+        hl::Hit {
+            index: 0,
+            name: name.into(),
+            path: path.into(),
+            full_path: full.into(),
+            is_folder: is_dir,
+            extension: None,
+            size,
+            date_modified: None,
+        }
+    }
+
+    #[test]
+    fn csv_escapes_special_chars() {
+        assert_eq!(csv_field("plain"), "plain");
+        assert_eq!(csv_field("a,b"), "\"a,b\"");
+        assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_field("line\nbreak"), "\"line\nbreak\"");
+    }
+
+    #[test]
+    fn csv_has_bom_header_and_rows() {
+        let rows = vec![
+            hit("报告,终版.docx", r"E:\a\报告,终版.docx", r"E:\a", false, Some(1234)),
+            hit("目录", r"E:\b\目录", r"E:\b", true, None),
+        ];
+        let csv = build_csv(&rows);
+        assert!(csv.starts_with('\u{feff}'), "需要 BOM");
+        assert!(csv.contains("名称,完整路径,所在路径,类型,大小(字节),修改时间"));
+        assert!(csv.contains("\"报告,终版.docx\""), "含逗号要加引号");
+        assert!(csv.contains(",1234,"), "大小原样输出");
+        assert!(csv.contains("文件夹"));
+        assert_eq!(csv.lines().count(), 3, "表头 + 2 行");
+    }
+
+    #[test]
+    fn human_size_units() {
+        assert_eq!(human(999), "999 B");
+        assert_eq!(human(1024), "1.0 KB");
+        assert_eq!(human(1536), "1.5 KB");
+        assert_eq!(human(1024 * 1024), "1.0 MB");
+    }
+
+    #[test]
+    fn time_format_is_local_plus8() {
+        // 2024-01-01 00:00:00 UTC = 2024-01-01 08:00 本地(+8)
+        assert_eq!(fmt_time(1_704_067_200), "2024-01-01 08:00");
+        assert_eq!(fmt_time_secs(1_704_067_200), "2024-01-01 08:00:00");
+    }
+}
+
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
@@ -844,6 +1109,3 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
-
-#[allow(dead_code)]
-fn unused(_p: PathBuf, _a: Align2) {}
