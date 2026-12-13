@@ -61,8 +61,9 @@ def main() -> int:
     rd = ROOT / "README.md"
     if rd.exists():
         t = rd.read_text(encoding="utf-8")
-        t = re.sub(r"(releases/download/)v\d+\.\d+\.\d+(/Hairline\.exe)",
-                   rf"\g<1>v{new}\g<2>", t)
+        # README 里下载链接统一走 releases/latest，不含版本号；
+        # 若历史文本里仍有 vX.Y.Z 直链则一并更新（兼容旧文本）。
+        t = re.sub(r"(releases/download/)v\d+\.\d+\.\d+(/Hairline)", rf"\g<1>v{new}\g<2>", t)
         t = re.sub(r"(直链 )v\d+\.\d+\.\d+", rf"\g<1>v{new}", t)
         rd.write_text(t, encoding="utf-8")
     git("add", "-A")
