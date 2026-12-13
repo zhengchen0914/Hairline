@@ -172,14 +172,19 @@ class SearchWorker(QThread):
             letters = drives or ready_drives()
             intended = ([os.path.abspath(r) for r in roots_env.split(";")] if roots_env
                         else [f"{l}:\\" for l in letters])
-            backend = make_backend()          # HL_ENGINE=rust（默认）/python
+            backend = make_backend(drives=letters)   # HL_ENGINE=rust/daemon/python
             self.index = backend
-            is_rust = getattr(backend, "name", "") == "rust"
+            kind = getattr(backend, "name", "python")
+            is_rust = kind == "rust"
+            is_daemon = kind == "daemon"
             self.index_progress.emit(
-                f"内核: {'Rust' if is_rust else 'Python'}")
+                f"内核: {'常驻服务' if is_daemon else ('Rust' if is_rust else 'Python')}")
 
             warm = False
-            if not os.environ.get("SIFT_NO_PERSIST"):
+            if is_daemon:
+                # 索引由守护进程持有：连接即用，无需本地缓存
+                backend.scan(drives=letters, progress=lambda s: self.index_progress.emit(s))
+            elif not os.environ.get("SIFT_NO_PERSIST"):
                 try:
                     if is_rust:
                         warm = backend.load() and sorted(backend.roots) == sorted(intended)
@@ -196,7 +201,7 @@ class SearchWorker(QThread):
                 except Exception:
                     warm = False
 
-            if not warm:
+            if not warm and not is_daemon:
                 use_mft = (
                     not roots_env
                     and os.environ.get("SIFT_ENGINE") != "traversal"
@@ -216,7 +221,7 @@ class SearchWorker(QThread):
                         progress=lambda s: self.index_progress.emit(s),
                     )
 
-            if not is_rust:
+            if not is_rust and not is_daemon:
                 # Python 内核的加速结构需要按全量重建
                 self.index._name_low = None
                 self.index._path_low = None
@@ -224,13 +229,15 @@ class SearchWorker(QThread):
                 self.index_progress.emit("建立搜索加速结构…")
                 self.index.prebuild()
 
-            if not os.environ.get("SIFT_NO_WATCH"):
+            if not os.environ.get("SIFT_NO_WATCH") and not is_daemon:
                 if is_rust:
                     if self.index.start_watch(intended):
                         self.index_progress.emit("变更监控已启动（Rust RDW）")
                 else:
                     self._watcher = watcher.DirectoryWatcher(self.index)
                     self._watcher.start()
+            elif is_daemon:
+                self.index_progress.emit("变更监控由常驻服务负责")
 
             self.index_progress.emit(self.index.info())
             if self._last:
@@ -649,8 +656,11 @@ class MainWindow(QMainWindow):
         scan_t = getattr(self.worker, "_scan_thread", None)
         if not os.environ.get("SIFT_NO_PERSIST") and not (scan_t and scan_t.is_alive()):
             idx = getattr(self.worker, "index", None)
+            kind = getattr(idx, "name", "")
             try:
-                if idx is not None and getattr(idx, "name", "") == "rust":
+                if kind == "daemon":
+                    idx.close()          # 索引在服务端，客户端只断开连接
+                elif kind == "rust":
                     idx.stop_watch()
                     idx.save()
                 elif idx is not None:

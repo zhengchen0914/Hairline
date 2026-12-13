@@ -160,11 +160,23 @@ class RustBackend:
         return len(self._idx)
 
 
-def make_backend(kind: str | None = None):
-    """按 HL_ENGINE 选择后端；Rust 不可用时回退 Python。"""
+def make_backend(kind: str | None = None, drives: list[str] | None = None):
+    """按 HL_ENGINE 选择后端；不可用时逐级回退。
+
+    rust   —— 进程内 Rust 内核（默认，单窗口最快）
+    daemon —— 常驻服务（多窗口共享一份索引；需 hairline-daemon.exe）
+    python —— 旧内核（回退用）
+    """
     from engine import NativeIndex
 
     kind = (kind or os.environ.get("HL_ENGINE", "rust")).lower()
+    if kind == "daemon":
+        try:
+            from hairline_client import DaemonBackend
+
+            return DaemonBackend(drives=drives)
+        except Exception:
+            kind = "rust"
     if kind == "rust" and available():
         try:
             return RustBackend()
