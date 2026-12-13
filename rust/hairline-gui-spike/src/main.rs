@@ -70,6 +70,12 @@ fn main() -> eframe::Result<()> {
         "Hairline",
         options,
         Box::new(|cc| {
+            if let Ok(s) = std::env::var("SPIKE_SCALE") {
+                if let Ok(v) = s.parse::<f32>() {
+                    cc.egui_ctx.set_pixels_per_point(v);
+                    eprintln!("SCALE pixels_per_point={v}");
+                }
+            }
             setup_fonts(&cc.egui_ctx);
             apply_style(&cc.egui_ctx);
             Ok(Box::new(state))
@@ -185,6 +191,16 @@ impl AppState {
 
 impl eframe::App for AppState {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 记录 IME / 文本输入事件：用于判断 winit 是否真的把组字过程送进 egui
+        ctx.input(|i| {
+            for e in &i.events {
+                let d = format!("{:?}", e);
+                if d.contains("Ime") || d.contains("Text") {
+                    eprintln!("IME_EVENT {}", d.chars().take(160).collect::<String>());
+                }
+            }
+        });
+
         // spike 专用：强制连续重绘，用于测量「2000 行结果集 + 滚动」下的帧率
         ctx.request_repaint();
 
@@ -347,6 +363,24 @@ impl eframe::App for AppState {
                                 egui::Color32::from_rgb(120, 128, 140),
                             );
                         }
+                        resp.context_menu(|ui| {
+                            if ui.button("打开").clicked() {
+                                let _ = std::process::Command::new("cmd")
+                                    .args(["/C", "start", "", &h.full_path])
+                                    .spawn();
+                                ui.close_menu();
+                            }
+                            if ui.button("打开所在文件夹并选中").clicked() {
+                                let _ = std::process::Command::new("explorer.exe")
+                                    .arg(format!("/select,{}", h.full_path))
+                                    .spawn();
+                                ui.close_menu();
+                            }
+                            if ui.button("复制完整路径").clicked() {
+                                ui.output_mut(|o| o.copied_text = h.full_path.clone());
+                                ui.close_menu();
+                            }
+                        });
                         if resp.double_clicked() {
                             let _ = std::process::Command::new("cmd")
                                 .args(["/C", "start", "", &h.full_path])
