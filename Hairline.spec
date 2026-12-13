@@ -4,9 +4,9 @@
 a = Analysis(
     ['app.py'],
     pathex=[],
-    binaries=[],
+    binaries=[('hairline_core.pyd', '.')],
     datas=[('design/hairline_icon.png', 'design')],
-    hiddenimports=[],
+    hiddenimports=['hairline_core'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

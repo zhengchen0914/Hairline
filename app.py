@@ -682,6 +682,12 @@ def _selftest() -> int:
         timer = QTimer(); timer.setInterval(50)
         timer.timeout.connect(lambda: loop.quit() if win.model.rowCount() > 0 else None)
         timer.start(); QTimer.singleShot(30000, loop.quit); loop.exec(); timer.stop()
+        be = getattr(win.worker, "index", None)
+        engine_name = getattr(be, "name", type(be).__name__ if be else "none")
+        print(f"selftest: engine={engine_name} rows={win.model.rowCount()}", flush=True)
+        if os.environ.get("SIFT_REQUIRE_RUST") and engine_name != "rust":
+            win.worker.stop()
+            return 2
         ok = win.model.rowCount() == 1
         win.worker.stop()
         return 0 if ok else 1
