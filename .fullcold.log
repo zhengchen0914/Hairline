@@ -1,0 +1,3 @@
+STARTUP first_frame=255ms
+TRAY ok
+SCAN_DONE mode=traversal entries=3311655 secs=13.49 warm=false indexMB=225

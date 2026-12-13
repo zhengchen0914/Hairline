@@ -51,7 +51,7 @@ const COLUMNS: [&str; 4] = ["名称", "大小", "修改时间", "所在路径"];
 enum Engine {
     Scanning {
         count: Arc<AtomicUsize>,
-        rx: Receiver<Result<hl::Index, String>>,
+        rx: Receiver<Result<(hl::Index, bool), String>>,
         started: Instant,
     },
     Ready(Arc<hl::Index>),
@@ -120,8 +120,26 @@ impl App {
         let (tx, rx) = channel();
         let roots: Vec<String> = drives.iter().map(|d| format!("{}:\\", d)).collect();
         let drives_for_scan = drives.clone();
+        let roots_for_warm = roots.clone();
         let c2 = Arc::clone(&count);
         std::thread::spawn(move || {
+            let no_persist = std::env::var("HAIRLINE_NO_PERSIST").as_deref() == Ok("1");
+            // 暖启动：缓存 roots 与本次一致则直接加载（与 Qt 版共用同一缓存文件）
+            if !no_persist {
+                if let Some(p) = persist_path() {
+                    if let Ok(idx) = hl::load(&p) {
+                        let mut got: Vec<String> = idx.roots().to_vec();
+                        let mut want = roots_for_warm.clone();
+                        got.sort();
+                        want.sort();
+                        if got == want {
+                            let _ = c2.store(idx.len(), Ordering::Relaxed);
+                            let _ = tx.send(Ok((idx, true)));
+                            return;
+                        }
+                    }
+                }
+            }
             // 与 Qt 版一致：管理员优先 MFT（更全更快），失败回退遍历
             let res = if hl::is_admin() {
                 hl::scan_mft(&drives_for_scan, |_msg| {
@@ -135,7 +153,13 @@ impl App {
                 Ok(i) => {
                     // 扫描结束后再做一次精确计数
                     c2.store(i.len(), Ordering::Relaxed);
-                    let _ = tx.send(Ok(i));
+                    // 冷启动落盘，下次暖启动
+                    if !no_persist {
+                        if let Some(p) = persist_path() {
+                            let _ = hl::save(&i, &p);
+                        }
+                    }
+                    let _ = tx.send(Ok((i, false)));
                 }
                 Err(e) => {
                     let _ = tx.send(Err(e));
@@ -363,16 +387,20 @@ impl App {
     fn poll_scan(&mut self, ctx: &egui::Context) {
         if let Engine::Scanning { rx, started, count } = &self.engine {
             match rx.try_recv() {
-                Ok(Ok(idx)) => {
+                Ok(Ok((idx, warm))) => {
                     let n = idx.len();
                     let secs = started.elapsed().as_secs_f64();
                     eprintln!(
-                        "SCAN_DONE mode={} entries={} secs={:.2} indexMB={}",
+                        "SCAN_DONE mode={} entries={} secs={:.2} warm={} indexMB={}",
                         if idx.mode == 1 { "mft" } else { "traversal" },
-                        n, secs, idx.stats().total_bytes / 1048576
+                        n, secs, warm, idx.stats().total_bytes / 1048576
                     );
                     self.engine = Engine::Ready(Arc::new(idx));
-                    self.flash(format!("索引就绪：{n} 条，{secs:.1} 秒"));
+                    self.flash(if warm {
+                        format!("暖启动 · {n} 条 · {secs:.2} 秒")
+                    } else {
+                        format!("索引就绪：{n} 条，{secs:.1} 秒")
+                    });
                     self.run_query();
                     ctx.request_repaint();
                 }
@@ -1200,6 +1228,15 @@ fn build_tray() -> Option<TrayState> {
         last_tooltip: String::new(),
         last_update: Instant::now() - std::time::Duration::from_secs(5),
     })
+}
+
+/// 索引缓存路径：与 Qt 版共用 `%LOCALAPPDATA%\Hairline\index_rust.hlid`，
+/// 同一 core 持久化格式，两版可互相暖启动。
+fn persist_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var("LOCALAPPDATA").ok()?;
+    let dir = std::path::PathBuf::from(base).join("Hairline");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join("index_rust.hlid"))
 }
 
 #[cfg(test)]
