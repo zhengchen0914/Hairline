@@ -19,8 +19,9 @@ ROOT = Path(__file__).resolve().parent
 
 
 def git(*args) -> str:
-    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True,
-                          text=True, check=True).stdout.strip()
+    out = subprocess.run(["git", *args], cwd=ROOT, capture_output=True,
+                         text=True, check=True).stdout
+    return (out or "").strip()
 
 
 def main() -> int:
@@ -68,8 +69,14 @@ def main() -> int:
         rd.write_text(t, encoding="utf-8")
     git("add", "-A")
     subj = message or f"Hairline v{new}"
-    git("commit", "-m", subj)
-    git("tag", "-a", f"v{new}", "-m", subj)
+    # 无改动时 commit 会报错，忽略；tag 已存在则跳过
+    try:
+        git("commit", "-m", subj)
+    except subprocess.CalledProcessError:
+        pass
+    existing = git("tag", "-l", f"v{new}")
+    if not existing:
+        git("tag", "-a", f"v{new}", "-m", subj)
     print(f"v{new} committed & tagged ({kind})")
     return 0
 
