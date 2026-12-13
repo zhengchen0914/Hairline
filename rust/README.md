@@ -65,6 +65,23 @@ Copy-Item .\target\release\hairline_core.dll ..\hairline_core.pyd -Force
 其子项因父记录缺失被回退挂到根目录 → 造出 `C:\msdt.exe` 之类不存在的路径。
 Rust 版只跳过 `rec_no < 16` 的真正元文件，不再按名字前缀过滤。
 
+## 监控与界面接线（A 阶段收口）
+
+- **监控已搬进 Rust**：`ReadDirectoryChangesW` + overlapped I/O，
+  `Index.start_watch()` / `stop_watch()`；索引放在 `Arc<RwLock<Index>>` 后面
+  （正好是 B 阶段多客户端要的形状），监控线程与查询线程共用同一份。
+  路径解析**不建全路径字典**（330 万条要 500 MB+），改用
+  `find_by_path`：借名字 blob 定位候选再逐候选重建比对。
+- **界面已接上**：`HL_ENGINE=rust`（默认）/`python`（旧内核回退）；
+  Rust 不可用时自动回退。`rust_backend.py` 把 Rust 内核包装成与
+  `NativeIndex` 相同的接口，GUI 代码不需要区分后端。
+
+| 端到端实测（E 盘 60 万条） | 结果 |
+|---|---|
+| 冷启动到可用 | **1.3 s** |
+| 暖启动 | **0.1 s** |
+| UI 查询 / 计数一致 / 监控启动 / 落盘 | 全 PASS |
+
 ## 已知差异 / 限制
 
 - **畸形文件名**：`\udcXX` 孤立代理字符（NTFS 中的非法 UTF-16 名）无法用 UTF-8 表示，

@@ -26,6 +26,9 @@ pub use persist::{load, save};
 mod scan;
 pub use scan::{enable_volume_privileges, is_admin, ready_drives, scan_mft, scan_traversal};
 
+mod watch;
+pub use watch::{start_watch, Watcher};
+
 pub const FLAG_DIR: u8 = 1;
 pub const FLAG_TOMB: u8 = 2;
 
@@ -301,6 +304,33 @@ impl Index {
         self.parent[i as usize] = parent as i32;
     }
 
+    /// 更新文件大小/修改时间（监控 MODIFIED 事件用）。
+    pub fn update_meta(&mut self, i: u32, size: i64, mtime: i64) {
+        self.size[i as usize] = size;
+        self.mtime[i as usize] = mtime;
+    }
+
+    /// 墓碑扩散：父目录被删后，其所有后代一并标记（迭代到稳定，最多 8 层）。
+    pub fn tomb_descendants(&mut self) {
+        for _ in 0..8 {
+            let mut changed = false;
+            for i in 0..self.parent.len() {
+                let p = self.parent[i];
+                if p < 0 {
+                    continue;
+                }
+                let parent_dead = self.flags[p as usize] & FLAG_TOMB != 0;
+                if parent_dead && self.flags[i] & FLAG_TOMB == 0 {
+                    self.flags[i] |= FLAG_TOMB;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     #[inline]
     pub fn is_tomb(&self, i: u32) -> bool {
         self.flags[i as usize] & FLAG_TOMB != 0
@@ -383,7 +413,12 @@ impl Index {
     }
 
     /// 子串候选（可选全词边界校验）。返回升序去重条目下标。
-    fn substr_candidates(&self, needle: &[u8], case_sensitive: bool, whole_word: bool) -> Vec<u32> {
+    pub(crate) fn substr_candidates(
+        &self,
+        needle: &[u8],
+        case_sensitive: bool,
+        whole_word: bool,
+    ) -> Vec<u32> {
         if needle.is_empty() {
             return Vec::new();
         }
@@ -574,16 +609,23 @@ impl Index {
             .map(|s| s.to_string())
             .collect();
 
+        // 空列表等价于「不限制」：Python 侧常见 exts=[]/drives=[] 的写法，
+        // 若当作 Some(空集合) 会把所有结果过滤掉。
         let exts: Option<HashSet<String>> = q
             .exts
             .as_ref()
+            .filter(|v| !v.is_empty())
             .map(|v| v.iter().map(|s| s.to_lowercase()).collect());
-        let drives: Option<HashSet<u8>> = q.drives.as_ref().map(|v| {
-            v.iter()
-                .filter_map(|s| s.chars().next())
-                .map(|c| c.to_ascii_uppercase() as u8)
-                .collect()
-        });
+        let drives: Option<HashSet<u8>> = q
+            .drives
+            .as_ref()
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                v.iter()
+                    .filter_map(|s| s.chars().next())
+                    .map(|c| c.to_ascii_uppercase() as u8)
+                    .collect()
+            });
 
         let mut matched: Vec<u32>;
         stage!(

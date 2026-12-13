@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -27,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from engine import NativeIndex, SearchSpec, Result, ready_drives
+from rust_backend import make_backend, available as rust_available
 from version import __version__
 import mft
 import persist
@@ -110,7 +112,7 @@ class SearchWorker(QThread):
         self._wake = QWaitCondition()
         self._pending = None
         self._stop = False
-        self.index = NativeIndex()
+        self.index = None   # _do_scan 里按 HL_ENGINE 选择内核
 
     def request(self, seq, spec):
         with QMutexLocker(self._mutex):
@@ -124,6 +126,12 @@ class SearchWorker(QThread):
         w = getattr(self, "_watcher", None)
         if w:
             w.stop()
+        idx = getattr(self, "index", None)
+        if idx is not None and hasattr(idx, "stop_watch"):
+            try:
+                idx.stop_watch()
+            except Exception:
+                pass
         self.wait(5000)
 
     def run(self):
@@ -141,6 +149,15 @@ class SearchWorker(QThread):
                 seq, spec = self._pending
                 self._pending = None
             self._last = (seq, spec)
+            # 内核尚未就绪（扫描线程还在建索引）：等它建好再查，
+            # 否则会拿到 None 直接报错（早期查询常发生）
+            waited = 0.0
+            while self.index is None and not self._stop and waited < 60.0:
+                time.sleep(0.02)
+                waited += 0.02
+            if self.index is None:
+                self.query_done.emit(seq, {"error": RuntimeError("索引尚未就绪"), "result": None})
+                continue
             try:
                 qr = self.index.search(spec)
                 self.query_done.emit(seq, {"error": None, "result": qr})
@@ -152,17 +169,34 @@ class SearchWorker(QThread):
             roots_env = os.environ.get("SIFT_SCAN_ROOTS")
             drives_env = os.environ.get("SIFT_SCAN_DRIVES")
             drives = drives_env.split(",") if drives_env else None
+            letters = drives or ready_drives()
             intended = ([os.path.abspath(r) for r in roots_env.split(";")] if roots_env
-                        else [f"{l}:\\" for l in (drives or ready_drives())])
-            warm = None
+                        else [f"{l}:\\" for l in letters])
+            backend = make_backend()          # HL_ENGINE=rust（默认）/python
+            self.index = backend
+            is_rust = getattr(backend, "name", "") == "rust"
+            self.index_progress.emit(
+                f"内核: {'Rust' if is_rust else 'Python'}")
+
+            warm = False
             if not os.environ.get("SIFT_NO_PERSIST"):
-                loaded, age = persist.load()
-                if loaded is not None and sorted(loaded.roots) == sorted(intended):
-                    warm = (loaded, age)
-            if warm:
-                self.index = warm[0]
-                self.index_progress.emit(f"暖启动 · 缓存 {warm[1]:.0f}s 前 · {self.index.info()}")
-            else:
+                try:
+                    if is_rust:
+                        warm = backend.load() and sorted(backend.roots) == sorted(intended)
+                        if warm:
+                            self.index_progress.emit(
+                                f"暖启动 · Rust 缓存 · {backend.entry_count:,} 条目")
+                    else:
+                        loaded, age = persist.load()
+                        if loaded is not None and sorted(loaded.roots) == sorted(intended):
+                            self.index = loaded
+                            warm = True
+                            self.index_progress.emit(
+                                f"暖启动 · 缓存 {age:.0f}s 前 · {loaded.info()}")
+                except Exception:
+                    warm = False
+
+            if not warm:
                 use_mft = (
                     not roots_env
                     and os.environ.get("SIFT_ENGINE") != "traversal"
@@ -170,26 +204,34 @@ class SearchWorker(QThread):
                 )
                 if use_mft:
                     try:
-                        self.index.scan_mft(drives=drives, progress=lambda s: self.index_progress.emit(s))
-                        self.index.start_monitor()
-                    except OSError:
-                        self.index.scan(roots=None, drives=drives,
+                        self.index.scan_mft(drives=letters,
+                                            progress=lambda s: self.index_progress.emit(s))
+                    except Exception:
+                        self.index.scan(roots=None, drives=letters,
                                         progress=lambda s: self.index_progress.emit(s))
                 else:
                     self.index.scan(
                         roots=roots_env.split(";") if roots_env else None,
-                        drives=drives,
+                        drives=letters,
                         progress=lambda s: self.index_progress.emit(s),
                     )
-            # 扫描期间可能已建过部分 blob/倒排，作废后重建全量
-            self.index._name_low = None
-            self.index._path_low = None
-            self.index._ext_post = None
+
+            if not is_rust:
+                # Python 内核的加速结构需要按全量重建
+                self.index._name_low = None
+                self.index._path_low = None
+                self.index._ext_post = None
+                self.index_progress.emit("建立搜索加速结构…")
+                self.index.prebuild()
+
             if not os.environ.get("SIFT_NO_WATCH"):
-                self._watcher = watcher.DirectoryWatcher(self.index)
-                self._watcher.start()
-            self.index_progress.emit("建立搜索加速结构…")
-            self.index.prebuild()
+                if is_rust:
+                    if self.index.start_watch(intended):
+                        self.index_progress.emit("变更监控已启动（Rust RDW）")
+                else:
+                    self._watcher = watcher.DirectoryWatcher(self.index)
+                    self._watcher.start()
+
             self.index_progress.emit(self.index.info())
             if self._last:
                 seq, spec = self._last
@@ -199,6 +241,8 @@ class SearchWorker(QThread):
                 except Exception as e:
                     self.query_done.emit(seq, {"error": e, "result": None})
         except Exception as e:
+            import traceback
+            traceback.print_exc()
             self.query_done.emit(-1, {"error": e, "result": None})
 
 
@@ -604,8 +648,13 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         scan_t = getattr(self.worker, "_scan_thread", None)
         if not os.environ.get("SIFT_NO_PERSIST") and not (scan_t and scan_t.is_alive()):
+            idx = getattr(self.worker, "index", None)
             try:
-                persist.save(self.worker.index)
+                if idx is not None and getattr(idx, "name", "") == "rust":
+                    idx.stop_watch()
+                    idx.save()
+                elif idx is not None:
+                    persist.save(idx)
             except OSError:
                 pass
         self.worker.stop()
