@@ -23,7 +23,7 @@ from PySide6.QtGui import QAction, QIcon, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
-    QPushButton, QStyle, QStatusBar, QTableView, QVBoxLayout, QWidget,
+    QPushButton, QStyle, QStatusBar, QSystemTrayIcon, QTableView, QVBoxLayout, QWidget,
     QAbstractItemView,
 )
 
@@ -347,6 +347,9 @@ class MainWindow(QMainWindow):
         self._debounce.timeout.connect(lambda: self.do_search())
         self.search_edit.setFocus()
         self.statusBar().showMessage("正在建立索引…")
+        self._really_quit = False
+        self.tray: QSystemTrayIcon | None = None
+        self._init_tray()
 
     def _build_ui(self):
         central = QWidget(self)
@@ -572,6 +575,8 @@ class MainWindow(QMainWindow):
             self.model.set_results(qr.results)
         self._pending_append = False
         self._update_stats(qr.elapsed_ms)
+        if self.tray is not None:
+            self._refresh_tray()
         self.statusBar().showMessage("搜索完成" if qr.results else "无结果")
 
     def _update_stats(self, ms=None):
@@ -652,7 +657,126 @@ class MainWindow(QMainWindow):
         except OSError as e:
             QMessageBox.warning(self, "导出失败", str(e))
 
+    # -- 托盘 ---------------------------------------------------------------
+
+    def _init_tray(self) -> None:
+        """系统托盘：显示内核/索引状态，并提供常驻服务的控制入口。"""
+        if os.environ.get("SIFT_NO_TRAY") or not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        icon_path = Path(__file__).resolve().parent / "design" / "hairline_icon.png"
+        icon = QIcon(str(icon_path)) if icon_path.is_file() else self.style().standardIcon(
+            QStyle.SP_FileDialogContentsView)
+        tray = QSystemTrayIcon(icon, self)
+        tray.setToolTip("Hairline")
+
+        menu = QMenu(self)
+        self.tray_show = QAction("显示窗口", self)
+        self.tray_show.triggered.connect(self._show_from_tray)
+        menu.addAction(self.tray_show)
+
+        self.tray_status = QAction("正在准备索引…", self)
+        self.tray_status.setEnabled(False)
+        menu.addAction(self.tray_status)
+        menu.addSeparator()
+
+        self.tray_restart = QAction("重启常驻服务", self)
+        self.tray_restart.triggered.connect(lambda: self._service_action("restart"))
+        menu.addAction(self.tray_restart)
+
+        self.tray_shutdown = QAction("退出常驻服务（释放内存）", self)
+        self.tray_shutdown.triggered.connect(lambda: self._service_action("shutdown"))
+        menu.addAction(self.tray_shutdown)
+        menu.addSeparator()
+
+        act_quit = QAction("退出程序", self)
+        act_quit.triggered.connect(self._quit_app)
+        menu.addAction(act_quit)
+
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self.tray = tray
+
+        self._tray_timer = QTimer(self)
+        self._tray_timer.setInterval(2000)
+        self._tray_timer.timeout.connect(self._refresh_tray)
+        self._tray_timer.start()
+        self._refresh_tray()
+
+    def _tray_text(self) -> str:
+        be = getattr(self.worker, "index", None)
+        if be is None:
+            return "正在准备索引…"
+        kind = getattr(be, "name", "python")
+        n = getattr(be, "entry_count", 0)
+        mode = "MFT" if getattr(be, "mode", "traversal") == "mft" else "遍历"
+        if kind == "daemon":
+            try:
+                st = be.status()
+                active = st.get("active", "?")
+                idle = st.get("idle_secs", "?")
+                return f"常驻服务（{mode}）· {n:,} 条 · 连接 {active} · 空闲 {idle}s"
+            except Exception:
+                return f"常驻服务（{mode}）· {n:,} 条 · 连接异常"
+        label = "Rust 内核" if kind == "rust" else "Python 内核"
+        return f"{label}（{mode}）· {n:,} 条"
+
+    def _refresh_tray(self) -> None:
+        if self.tray is None:
+            return
+        text = self._tray_text()
+        self.tray.setToolTip(f"Hairline · {text}")
+        self.tray_status.setText(text)
+        be = getattr(self.worker, "index", None)
+        is_daemon = getattr(be, "name", "") == "daemon"
+        self.tray_restart.setVisible(is_daemon)
+        self.tray_shutdown.setVisible(is_daemon)
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self._show_from_tray()
+
+    def _show_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self.search_edit.setFocus()
+
+    def _quit_app(self) -> None:
+        self._really_quit = True
+        self.close()
+
+    def _service_action(self, kind: str) -> None:
+        """在后台线程操作常驻服务，避免卡住界面。"""
+        be = getattr(self.worker, "index", None)
+        if getattr(be, "name", "") != "daemon":
+            return
+
+        def work() -> None:
+            try:
+                if kind == "restart":
+                    ok = be.restart()
+                    msg = "常驻服务已重启" if ok else "重启失败（下次搜索会自动再拉起）"
+                else:
+                    be.shutdown()
+                    msg = "常驻服务已退出（下次搜索会自动拉起）"
+            except Exception as e:
+                msg = f"操作失败：{e}"
+            QTimer.singleShot(0, lambda: self.statusBar().showMessage(msg, 6000))
+
+        threading.Thread(target=work, daemon=True, name="hairline-tray-action").start()
+
     def closeEvent(self, event):
+        if (not self._really_quit
+                and self.tray is not None
+                and os.environ.get("SIFT_TRAY_ON_CLOSE")):
+            event.ignore()
+            self.hide()
+            self.tray.showMessage("Hairline", "已最小化到托盘，双击图标可恢复",
+                                  QSystemTrayIcon.Information, 3000)
+            return
+        if self.tray is not None:
+            self.tray.hide()
         scan_t = getattr(self.worker, "_scan_thread", None)
         if not os.environ.get("SIFT_NO_PERSIST") and not (scan_t and scan_t.is_alive()):
             idx = getattr(self.worker, "index", None)

@@ -15,6 +15,7 @@ import ctypes
 import json
 import os
 import subprocess
+import threading
 import time
 from ctypes import wintypes
 from datetime import datetime
@@ -141,6 +142,8 @@ class DaemonBackend:
         self.pipe_name = pipe or pipe_name_for(self.drives)
         self.pipe_path = default_pipe(self.pipe_name)
         self.mode = mode
+        # 托盘操作（重启/退出服务）与工作线程查询会并发，连接读写加锁
+        self._lock = threading.RLock()
         self.roots: list[str] = []
         self.scan_seconds = 0.0
         self._proc: subprocess.Popen | None = None
@@ -151,6 +154,10 @@ class DaemonBackend:
     # -- 连接 / 拉起 -------------------------------------------------------
 
     def _try_connect(self) -> bool:
+        with self._lock:
+            return self._try_connect_locked()
+
+    def _try_connect_locked(self) -> bool:
         try:
             self._conn = _Conn(self.pipe_path)
             return True
@@ -174,6 +181,8 @@ class DaemonBackend:
             args += ["--drives", ",".join(self.drives)]
         if self.mode:
             args += ["--mode", self.mode]
+        idle = os.environ.get("HAIRLINE_IDLE_EXIT", "1800")
+        args += ["--idle-exit", idle]
         self._proc = subprocess.Popen(
             args, creationflags=CREATE_NO_WINDOW,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -189,12 +198,36 @@ class DaemonBackend:
         raise PipeError("等待守护进程就绪超时")
 
     def _refresh_stats(self) -> None:
+        with self._lock:
+            self._refresh_stats_locked()
+
+    def _refresh_stats_locked(self) -> None:
         try:
             self._stats = self._conn.call({"op": "stats"}) or {}
             self.roots = list(self._stats.get("roots") or [])
             self.mode = "mft" if self._stats.get("mode") == 1 else "traversal"
         except Exception:
             self._stats = {}
+
+    def ping(self) -> dict:
+        """服务端状态：pid / active 连接数 / 空闲秒数 / 已服务请求数。"""
+        with self._lock:
+            try:
+                return self._conn.call({"op": "ping"}) or {}
+            except PipeError:
+                if self._try_connect_locked():
+                    return self._conn.call({"op": "ping"}) or {}
+                raise
+
+    def status(self) -> dict:
+        """供托盘/状态栏显示的合并信息。"""
+        st = dict(self._stats)
+        try:
+            st.update(self.ping())
+        except PipeError:
+            st["alive"] = False
+        st.setdefault("alive", True)
+        return st
 
     # -- 与 NativeIndex/RustBackend 对齐的接口 -----------------------------
 
@@ -239,6 +272,10 @@ class DaemonBackend:
         return f"Hairline 常驻服务（{mode}） · {self.entry_count:,} 条目 · 索引 {mb} MB"
 
     def search(self, spec: SearchSpec) -> QueryResult:
+        with self._lock:
+            return self._search_locked(spec)
+
+    def _search_locked(self, spec: SearchSpec) -> QueryResult:
         q = {f: getattr(spec, f) for f in _SPEC_FIELDS}
         for key in ("exts", "drives"):
             if isinstance(q.get(key), (list, tuple)) and not q[key]:
@@ -275,9 +312,32 @@ class DaemonBackend:
             self.close()
 
     def close(self) -> None:
-        if self._conn:
-            self._conn.close()
-            self._conn = None
+        with self._lock:
+            if self._conn:
+                self._conn.close()
+                self._conn = None
+
+    def restart(self, timeout: float = 180.0) -> bool:
+        """重启常驻服务：断开 → 请求旧服务退出 → 重新拉起 → 重连。"""
+        with self._lock:
+            try:
+                if self._conn:
+                    self._conn.call({"op": "shutdown"})
+            except PipeError:
+                pass
+            self.close()
+            if self._proc is not None:
+                try:
+                    self._proc.wait(timeout=3)
+                except Exception:
+                    pass
+                self._proc = None
+            self._stats = {}
+        try:
+            self._connect(autostart=True)
+        except Exception:
+            return False
+        return True
 
     def __del__(self):
         try:

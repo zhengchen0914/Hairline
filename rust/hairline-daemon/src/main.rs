@@ -1,12 +1,16 @@
 //! Hairline 常驻服务：一份索引，多个客户端共享。
 //!
-//! 传输：Windows 命名管道（字节模式 + 长度前缀帧），不监听任何 TCP 端口。
+//! 传输：Windows 命名管道（字节模式 + u32 长度前缀帧），不监听任何 TCP 端口。
 //! 协议：JSON，与 PyO3 边界的 wire format 完全一致（B 阶段不需要新格式）。
 //!
 //! 用法：
-//!   hairline-daemon --pipe hairline-search --drives C,D,E [--mode mft|traversal]
+//!   hairline-daemon --pipe hairline-search --drives C,D,E \
+//!                   [--mode mft|traversal] [--idle-exit 秒数，0=不退出]
 //!   请求：{"op":"search","query":{...}} / {"op":"stats"} / {"op":"ping"} / {"op":"shutdown"}
 //!   响应：{"ok":true,"data":...} 或 {"ok":false,"error":"..."}
+//!
+//! 生命周期：所有客户端断开后，若空闲超过 --idle-exit 秒则自动退出
+//! （客户端按需再拉起，不影响体验；默认 1800 秒）。
 
 use std::ffi::c_void;
 use std::ptr;
@@ -30,6 +34,9 @@ const PIPE_UNLIMITED_INSTANCES: Dword = 255;
 const ERROR_BROKEN_PIPE: Dword = 109;
 const ERROR_PIPE_CONNECTED: Dword = 535;
 const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+const PIPE_INSTANCES: usize = 4;
+const DEFAULT_IDLE_EXIT_SECS: u64 = 1800;
+const IDLE_CHECK_INTERVAL_MS: u64 = 5000;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -56,6 +63,13 @@ extern "system" {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,12 +101,36 @@ struct Shared {
     index: Arc<RwLock<hl::Index>>,
     shutdown: AtomicBool,
     served: AtomicU64,
+    /// 最近一次活动（UNIX 毫秒）：建索引完成 / 建立连接 / 处理请求
+    last_activity_ms: AtomicU64,
+    /// 当前连接数（GUI 保持连接时不会空闲退出）
+    active: AtomicU64,
+    /// 空闲多少秒后退出；0 = 永不退出
+    idle_exit_secs: u64,
+}
+
+impl Shared {
+    fn touch(&self) {
+        self.last_activity_ms.store(now_ms(), Ordering::SeqCst);
+    }
+
+    fn idle_secs(&self) -> u64 {
+        let last = self.last_activity_ms.load(Ordering::SeqCst);
+        if last == 0 {
+            return 0;
+        }
+        now_ms().saturating_sub(last) / 1000
+    }
 }
 
 fn main() {
     let mut pipe_name = "hairline-search".to_string();
     let mut drives: Vec<char> = hl::ready_drives();
     let mut mode = if hl::is_admin() { "mft" } else { "traversal" }.to_string();
+    let mut idle_exit_secs = std::env::var("HAIRLINE_IDLE_EXIT")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_IDLE_EXIT_SECS);
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -120,14 +158,22 @@ fn main() {
                 }
                 i += 2;
             }
+            "--idle-exit" => {
+                if i + 1 < args.len() {
+                    idle_exit_secs = args[i + 1].parse().unwrap_or(DEFAULT_IDLE_EXIT_SECS);
+                }
+                i += 2;
+            }
             _ => i += 1,
         }
     }
 
-    eprintln!("[daemon] pipe={} drives={:?} mode={}", pipe_name, drives, mode);
+    eprintln!(
+        "[daemon] pipe={} drives={:?} mode={} idle_exit={}s",
+        pipe_name, drives, mode, idle_exit_secs
+    );
 
-    // 建索引（失败直接退出：客户端会读不到 pipe 并回退进程内内核）
-    let mut index = if mode == "mft" {
+    let index = if mode == "mft" {
         match hl::scan_mft(&drives, |m| eprintln!("[daemon] {}", m)) {
             Ok(idx) => idx,
             Err(e) => {
@@ -157,10 +203,11 @@ fn main() {
         }
     };
 
+    let stats = index.stats();
     eprintln!(
-        "[daemon] 索引就绪 {} 条（{} MB, {} 秒）",
+        "[daemon] 索引就绪 {} 条（{} MB, mode={}）",
         index.len(),
-        index.stats().total_bytes / 1048576,
+        stats.total_bytes / 1048576,
         index.mode
     );
 
@@ -168,21 +215,40 @@ fn main() {
         index: Arc::new(RwLock::new(index)),
         shutdown: AtomicBool::new(false),
         served: AtomicU64::new(0),
+        last_activity_ms: AtomicU64::new(now_ms()),
+        active: AtomicU64::new(0),
+        idle_exit_secs,
     });
 
-    // 监控
+    // 监控（随进程存活）
     {
         let idx = Arc::clone(&shared.index);
         let roots = idx.read().map(|g| g.roots.clone()).unwrap_or_default();
-        let _w = hl::start_watch(idx, roots);
-        // watcher 随进程存活；这里泄漏是有意的（daemon 生命周期 = 进程生命周期）
-        std::mem::forget(_w);
+        let w = hl::start_watch(idx, roots);
+        std::mem::forget(w);
     }
 
-    // 4 个管道实例并发服务
-    let mut threads = Vec::new();
+    // 空闲退出监视
+    if idle_exit_secs > 0 {
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(IDLE_CHECK_INTERVAL_MS));
+            if shared.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            let idle = shared.idle_secs();
+            let active = shared.active.load(Ordering::SeqCst);
+            if active == 0 && idle >= shared.idle_exit_secs {
+                eprintln!("[daemon] 空闲 {} 秒（无客户端），自动退出", idle);
+                std::process::exit(0);
+            }
+        });
+    }
+
+    // 多个管道实例并发服务
     let full_name = format!("\\\\.\\pipe\\{}", pipe_name);
-    for _ in 0..4 {
+    let mut threads = Vec::new();
+    for _ in 0..PIPE_INSTANCES {
         let name = full_name.clone();
         let shared = Arc::clone(&shared);
         threads.push(std::thread::spawn(move || loop {
@@ -199,7 +265,10 @@ fn main() {
     for t in threads {
         let _ = t.join();
     }
-    eprintln!("[daemon] 退出，累计服务 {} 次请求", shared.served.load(Ordering::SeqCst));
+    eprintln!(
+        "[daemon] 退出，累计服务 {} 次请求",
+        shared.served.load(Ordering::SeqCst)
+    );
 }
 
 /// 建立一次连接并服务直到客户端断开。返回 false 表示应停止服务。
@@ -231,12 +300,16 @@ fn serve_once(name: &str, shared: &Arc<Shared>) -> bool {
         }
     }
 
+    shared.active.fetch_add(1, Ordering::SeqCst);
+    shared.touch();
+
     loop {
         let req = match read_frame(pipe) {
             Some(v) => v,
             None => break,
         };
         shared.served.fetch_add(1, Ordering::SeqCst);
+        shared.touch();
         let resp = handle(&req, shared);
         if write_frame(pipe, &resp).is_none() {
             break;
@@ -245,6 +318,9 @@ fn serve_once(name: &str, shared: &Arc<Shared>) -> bool {
             break;
         }
     }
+
+    shared.active.fetch_sub(1, Ordering::SeqCst);
+    shared.touch();
 
     unsafe {
         FlushFileBuffers(pipe);
@@ -263,9 +339,14 @@ fn handle(raw: &[u8], shared: &Arc<Shared>) -> Vec<u8> {
         }
     };
     match req.op.as_str() {
-        "ping" => serde_json::to_vec(&Response::ok(
-            serde_json::json!({ "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION") }),
-        ))
+        "ping" => serde_json::to_vec(&Response::ok(serde_json::json!({
+            "pid": std::process::id(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "active": shared.active.load(Ordering::SeqCst),
+            "idle_secs": shared.idle_secs(),
+            "idle_exit_secs": shared.idle_exit_secs,
+            "served": shared.served.load(Ordering::SeqCst),
+        })))
         .unwrap_or_default(),
         "stats" => {
             let g = match shared.index.read() {
@@ -275,7 +356,23 @@ fn handle(raw: &[u8], shared: &Arc<Shared>) -> Vec<u8> {
                         .unwrap_or_default()
                 }
             };
-            serde_json::to_vec(&Response::ok(g.stats())).unwrap_or_default()
+            let mut v = match serde_json::to_value(g.stats()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return serde_json::to_vec(&Response::<Value>::err(e.to_string()))
+                        .unwrap_or_default()
+                }
+            };
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("pid".into(), serde_json::json!(std::process::id()));
+                obj.insert("active".into(), serde_json::json!(shared.active.load(Ordering::SeqCst)));
+                obj.insert("idle_secs".into(), serde_json::json!(shared.idle_secs()));
+                obj.insert(
+                    "idle_exit_secs".into(),
+                    serde_json::json!(shared.idle_exit_secs),
+                );
+            }
+            serde_json::to_vec(&Response::ok(v)).unwrap_or_default()
         }
         "search" => {
             let qv = match req.query {
@@ -301,15 +398,12 @@ fn handle(raw: &[u8], shared: &Arc<Shared>) -> Vec<u8> {
             };
             match g.search(&q) {
                 Ok(r) => serde_json::to_vec(&Response::ok(r)).unwrap_or_default(),
-                Err(e) => {
-                    serde_json::to_vec(&Response::<Value>::err(e)).unwrap_or_default()
-                }
+                Err(e) => serde_json::to_vec(&Response::<Value>::err(e)).unwrap_or_default(),
             }
         }
         "shutdown" => {
             shared.shutdown.store(true, Ordering::SeqCst);
-            serde_json::to_vec(&Response::ok(serde_json::json!({ "bye": true })))
-                .unwrap_or_default()
+            serde_json::to_vec(&Response::ok(serde_json::json!({ "bye": true }))).unwrap_or_default()
         }
         other => serde_json::to_vec(&Response::<Value>::err(format!("未知 op: {}", other)))
             .unwrap_or_default(),
