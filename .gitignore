@@ -17,3 +17,9 @@ rust/target/
 # C 阶段验证临时文件
 .spike*
 
+
+# C 阶段运行日志/截图临时文件
+.c*.log
+.c*_shot*.png
+.tray*.png
+
