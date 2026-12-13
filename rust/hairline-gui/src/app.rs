@@ -18,8 +18,19 @@ use std::time::Instant;
 use eframe::egui;
 use egui::{Align2, Color32, RichText, Sense, Stroke};
 use hairline_core as hl;
+use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::theme as t;
+
+/// 托盘（懒创建：必须在事件循环所在线程 init）
+struct TrayState {
+    _icon: TrayIcon,
+    show_item: MenuItem,
+    quit_item: MenuItem,
+    last_tooltip: String,
+    last_update: Instant,
+}
 
 /// 文件大类 → 后缀集合（与 Python 版保持同一份清单）
 const TYPES: &[(&str, &str)] = &[
@@ -77,6 +88,12 @@ pub struct App {
     search_id: Option<egui::Id>,
     /// 键盘移动选中后需要滚动到该行
     scroll_to_row: Option<usize>,
+    /// 用户拖拽后的列宽（None = 每次按可用宽度响应式计算）
+    col_w: Option<[f32; 4]>,
+    tray: Option<TrayState>,
+    tray_tried: bool,
+    /// 关闭窗口时隐藏到托盘（HAIRLINE_TRAY_ON_CLOSE=1）
+    tray_on_close: bool,
 
     boot: Instant,
     first_frame_logged: bool,
@@ -143,6 +160,10 @@ impl App {
             focus_search: false,
             search_id: None,
             scroll_to_row: None,
+            col_w: None,
+            tray: None,
+            tray_tried: false,
+            tray_on_close: std::env::var("HAIRLINE_TRAY_ON_CLOSE").as_deref() == Ok("1"),
             boot,
             first_frame_logged: false,
             status_msg: String::new(),
@@ -174,6 +195,10 @@ impl App {
             focus_search: false,
             search_id: None,
             scroll_to_row: None,
+            col_w: None,
+            tray: None,
+            tray_tried: false,
+            tray_on_close: false,
             boot,
             first_frame_logged: false,
             status_msg: String::new(),
@@ -363,6 +388,14 @@ impl eframe::App for App {
             eprintln!("STARTUP first_frame={}ms", self.boot.elapsed().as_millis());
         }
         self.poll_scan(ctx);
+        self.pump_tray(ctx);
+
+        // 关闭窗口：托盘模式下改为隐藏，退出走托盘菜单
+        if ctx.input(|i| i.viewport().close_requested()) && self.tray_on_close && self.tray.is_some()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
 
         // 快捷键：Ctrl+F 聚焦搜索、F5 刷新、Esc 清除选中、↑↓ 移动选中、Enter 打开
         let (ctrl_f, ctrl_e, f5, esc, enter, up, down, search_focused) = ctx.input(|i| {
@@ -433,6 +466,58 @@ impl eframe::App for App {
 
 impl App {
     // ---------- 顶部：搜索框 + 过滤面板 ----------
+
+    /// 托盘：懒初始化 + 事件轮询 + 提示更新。
+    fn pump_tray(&mut self, ctx: &egui::Context) {
+        if self.tray.is_none() && !self.tray_tried {
+            self.tray_tried = true;
+            self.tray = build_tray();
+            if self.tray.is_none() {
+                eprintln!("TRAY 初始化失败（不影响主窗口）");
+            } else {
+                eprintln!("TRAY ok");
+            }
+        }
+        let Some(tray) = self.tray.as_mut() else {
+            return;
+        };
+
+        // 菜单事件
+        while let Ok(ev) = MenuEvent::receiver().try_recv() {
+            if ev.id == tray.show_item.id() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            } else if ev.id == tray.quit_item.id() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        // 双击托盘图标 → 显示窗口
+        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+            if matches!(ev, TrayIconEvent::DoubleClick { .. }) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+
+        // 提示文本（2 秒节流）
+        if tray.last_update.elapsed() >= std::time::Duration::from_secs(2) {
+            tray.last_update = Instant::now();
+            let tip = format!(
+                "Hairline · {} · 命中 {}",
+                match &self.engine {
+                    Engine::Scanning { .. } => "索引中".to_string(),
+                    Engine::Failed(_) => "索引失败".to_string(),
+                    Engine::Ready(i) => format!("{} 条", i.len()),
+                },
+                self.total
+            );
+            if tip != tray.last_tooltip {
+                let _ = tray._icon.set_tooltip(Some(&tip));
+                tray.last_tooltip = tip;
+            }
+        }
+    }
+
     fn ui_search(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
 
@@ -631,13 +716,23 @@ impl App {
         let rest = (avail - size_w - time_w - 16.0).max(240.0);
         let name_w = (rest * 0.46).max(200.0);
         let path_w = (rest - name_w).max(120.0);
-        let widths = [name_w, size_w, time_w, path_w];
+        let mut widths = [name_w, size_w, time_w, path_w];
+        // 用户拖过列宽就以用户为准（但仍夹紧在可用范围内）
+        if let Some(cw) = self.col_w {
+            let scale = (avail - 16.0).max(240.0) / cw.iter().sum::<f32>().max(1.0);
+            if (cw.iter().sum::<f32>() - (avail - 16.0)).abs() < 400.0 {
+                widths = cw;
+            } else {
+                widths = cw.map(|w| w * scale);
+            }
+        }
 
         // 表头：手绘而非 Button —— egui 的 Button 文本是居中的，
         // 会和左对齐的单元格错位（Qt 版当年踩过同一个坑）。
         let sort_col = self.sort_col;
         let sort_desc = self.sort_desc;
         let mut header_click: Option<usize> = None;
+        let mut dragged_cols: Option<[f32; 4]> = None;
         egui::Frame::none()
             .fill(t::SURFACE)
             .rounding(egui::Rounding {
@@ -687,7 +782,32 @@ impl App {
                         .galley(egui::pos2(px, y - g.size().y / 2.0), g, t::TEXT_SECOND);
                     x += widths[i];
                 }
+
+                // 列宽拖拽把手（边界上 6px 宽的热区）
+                for i in 0..3 {
+                    let bx = rect.left() + 8.0 + widths[..=i].iter().sum::<f32>();
+                    let handle = egui::Rect::from_min_size(
+                        egui::pos2(bx - 3.0, rect.top()),
+                        egui::vec2(6.0, rect.height()),
+                    );
+                    let h = ui.interact(handle, egui::Id::new(("coldrag", i)), Sense::drag());
+                    if h.hovered() || h.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                    if h.dragged() {
+                        let d = h.drag_delta().x;
+                        if d.abs() > 0.01 {
+                            let mut w = widths;
+                            w[i] = (w[i] + d).max(60.0);
+                            w[i + 1] = (w[i + 1] - d).max(60.0);
+                            dragged_cols = Some(w);
+                        }
+                    }
+                }
             });
+        if let Some(c) = dragged_cols {
+            self.col_w = Some(c);
+        }
         if let Some(i) = header_click {
             if sort_col == i {
                 self.sort_desc = !sort_desc;
@@ -1039,6 +1159,36 @@ fn build_csv(hits: &[hl::Hit]) -> String {
         ));
     }
     out
+}
+
+/// 构建托盘图标 + 菜单（必须在事件循环线程调用）。
+fn build_tray() -> Option<TrayState> {
+    let png = include_bytes!("../../../design/hairline_icon.png");
+    let img = image::load_from_memory(png).ok()?.to_rgba8();
+    let small = image::imageops::resize(&img, 32, 32, image::imageops::FilterType::Lanczos3);
+    let icon = Icon::from_rgba(small.into_raw(), 32, 32).ok()?;
+
+    let menu = Menu::new();
+    let show_item = MenuItem::new("显示窗口", true, None);
+    let quit_item = MenuItem::new("退出 Hairline", true, None);
+    menu.append(&show_item).ok()?;
+    menu.append(&tray_icon::menu::PredefinedMenuItem::separator()).ok()?;
+    menu.append(&quit_item).ok()?;
+
+    let icon = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("Hairline")
+        .with_icon(icon)
+        .build()
+        .ok()?;
+
+    Some(TrayState {
+        _icon: icon,
+        show_item,
+        quit_item,
+        last_tooltip: String::new(),
+        last_update: Instant::now() - std::time::Duration::from_secs(5),
+    })
 }
 
 #[cfg(test)]
