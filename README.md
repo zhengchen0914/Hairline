@@ -17,7 +17,7 @@
 
 ### 下载运行
 
-1. 到 [Releases](https://github.com/zhengchen0914/Hairline/releases) 下载最新 `Hairline.exe`（或[直链 v0.2.0](https://github.com/zhengchen0914/Hairline/releases/download/v0.2.0/Hairline.exe)）
+1. 到 [Releases](https://github.com/zhengchen0914/Hairline/releases) 下载最新 `Hairline.exe`（或[直链 v0.3.0](https://github.com/zhengchen0914/Hairline/releases/download/v0.3.0/Hairline.exe)）
 2. 双击即用（普通模式 = 遍历索引）
 3. 想要更全更快：**右键 → 以管理员身份运行**（MFT 模式）
 
