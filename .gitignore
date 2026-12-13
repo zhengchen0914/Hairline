@@ -13,3 +13,7 @@ rust/target/
 .mft_*.json
 .mft_*.txt
 
+
+# C 阶段验证临时文件
+.spike*
+

@@ -1,5 +1,5 @@
 [workspace]
-members = ["hairline-core", "hairline-py", "hairline-daemon"]
+members = ["hairline-core", "hairline-py", "hairline-daemon", "hairline-gui-spike"]
 resolver = "2"
 
 [profile.release]
