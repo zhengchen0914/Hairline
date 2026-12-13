@@ -28,3 +28,7 @@ rust/target/
 .gui_*.log
 .standalone_test/
 
+
+.warm*.log
+.full*.log
+
