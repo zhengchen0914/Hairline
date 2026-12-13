@@ -1,0 +1,13 @@
+{
+  "drives": [
+    "C",
+    "D",
+    "E",
+    "F",
+    "G"
+  ],
+  "admin": true,
+  "mft_seconds": 3.84,
+  "mft_entries": 3361960,
+  "mft_stats_mb": 229
+}

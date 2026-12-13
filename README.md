@@ -4,7 +4,7 @@
 
 ## 介绍
 
-- **自主索引引擎**：管理员模式直读 NTFS MFT（覆盖权限盲区，330 万条目约 13 秒）；普通模式自动回退目录遍历（约 10 秒），无需管理员
+- **自主索引引擎（Rust 核心）**：管理员模式直读 NTFS MFT（覆盖权限盲区，全盘 336 万条约 3.8 秒）；普通模式自动回退目录遍历（全盘约 7.8 秒），无需管理员
 - **渐进索引**：建索引期间即可搜索（部分结果），扫完自动刷新补全
 - **实时监控**：文件新建/修改/改名/删除秒级反映到搜索结果
 - **暖启动**：索引自动保存，重启后秒级恢复（10 分钟内）
@@ -17,7 +17,7 @@
 
 ### 下载运行
 
-1. 到 [Releases](https://github.com/zhengchen0914/Hairline/releases) 下载最新 `Hairline.exe`（或[直链 v0.1.3](https://github.com/zhengchen0914/Hairline/releases/download/v0.1.3/Hairline.exe)）
+1. 到 [Releases](https://github.com/zhengchen0914/Hairline/releases) 下载最新 `Hairline.exe`（或[直链 v0.2.0](https://github.com/zhengchen0914/Hairline/releases/download/v0.2.0/Hairline.exe)）
 2. 双击即用（普通模式 = 遍历索引）
 3. 想要更全更快：**右键 → 以管理员身份运行**（MFT 模式）
 

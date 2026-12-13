@@ -446,169 +446,166 @@ fn mft_runs(vh: &VolumeHandle, vd: &NtfsVolumeData) -> Result<Vec<(i64, i64)>, S
     Err("$MFT 数据 runs 解析失败".into())
 }
 
-/// MFT 直读扫描。多线程解析，结果按记录号升序灌入索引。
-pub fn scan_mft(
-    drives: &[char],
-    mut progress: impl FnMut(&str),
-) -> Result<Index, String> {
+/// 单盘扫描成果（记录号 + 名字 + 父记录号）。
+pub struct EntryFrag {
+    pub rec_no: u32,
+    pub name: String,
+    pub parent_rec: u32,
+    pub is_dir: bool,
+    pub size: i64,
+    pub mtime: i64,
+}
+
+/// 扫描单个卷的 MFT，返回未映射父链的条目列表与记录总数。
+pub fn scan_volume(letter: char) -> Result<(Vec<EntryFrag>, u32), String> {
+    let vh = VolumeHandle::open(letter)?;
+    let vd = vh.volume_data()?;
+    let frs = vd.bytes_per_file_record_segment as usize;
+    let bpc = vd.bytes_per_cluster as i64;
+    let runs = mft_runs(&vh, &vd)?;
+
+    let mut extents: Vec<(u32, i64, i64)> = Vec::new();
+    let mut acc: u32 = 0;
+    for (lcn, clusters) in runs {
+        let n = (clusters * bpc / frs as i64) as u32;
+        extents.push((acc, lcn, clusters));
+        acc = acc.saturating_add(n);
+    }
+
+    let mut out: Vec<EntryFrag> = Vec::with_capacity(acc as usize);
+    let chunk_bytes = 24 * 1024 * 1024usize;
+    let nthreads = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(4)
+        .min(8);
+
+    for (start_rec, lcn, clusters) in extents {
+        let n_rec = (clusters * bpc / frs as i64) as u32;
+        let per_chunk = (chunk_bytes / frs).max(1) as u32;
+        let mut local: u32 = 0;
+        while local < n_rec {
+            let take = per_chunk.min(n_rec - local);
+            let bytes = take as usize * frs;
+            let buf = vh.read_at(lcn * bpc + (local as i64) * frs as i64, bytes)?;
+            let base_rec = start_rec + local;
+            let sub = (take as usize).div_ceil(nthreads).max(1);
+            std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for t in 0..nthreads {
+                    let lo = t * sub;
+                    if lo >= take as usize {
+                        break;
+                    }
+                    let hi = ((t + 1) * sub).min(take as usize);
+                    let slice = &buf[..];
+                    let sector = vd.bytes_per_sector as usize;
+                    handles.push(s.spawn(move || {
+                        let mut part: Vec<EntryFrag> = Vec::with_capacity(hi - lo);
+                        for k in lo..hi {
+                            let off = k * frs;
+                            if off + frs > slice.len() {
+                                break;
+                            }
+                            let rec_no = base_rec + k as u32;
+                            if rec_no < 16 || rec_no == 5 {
+                                continue;
+                            }
+                            if let Some(r) = parse_record(&slice[off..off + frs], rec_no, sector, bpc) {
+                                // 硬链接展开 + 按 (父,名) 去重 + 命名空间过滤
+                                let filtered: Vec<_> = r
+                                    .names
+                                    .iter()
+                                    .filter(|(ns, _, _)| *ns == 0 || *ns == 1 || *ns == 3)
+                                    .cloned()
+                                    .collect();
+                                let src = if filtered.is_empty() { r.names } else { filtered };
+                                let mut seen = std::collections::HashSet::new();
+                                let mtime = if r.mtime != 0 {
+                                    (r.mtime - EPOCH_DIFF_100NS) / 10_000_000
+                                } else {
+                                    0
+                                };
+                                for (_, parent_rec, name) in src {
+                                    if name.is_empty() {
+                                        continue;
+                                    }
+                                    if !seen.insert((parent_rec, name.clone())) {
+                                        continue;
+                                    }
+                                    part.push(EntryFrag {
+                                        rec_no,
+                                        name,
+                                        parent_rec: parent_rec as u32,
+                                        is_dir: r.is_dir,
+                                        size: r.size,
+                                        mtime,
+                                    });
+                                }
+                            }
+                        }
+                        part
+                    }));
+                }
+                for h in handles {
+                    out.extend(h.join().unwrap_or_default());
+                }
+            });
+            local += take;
+        }
+    }
+    Ok((out, acc))
+}
+/// MFT 直读扫描（按盘并行；盘内再按 extent 分块并行解析）。
+pub fn scan_mft(drives: &[char], mut progress: impl FnMut(&str)) -> Result<Index, String> {
     enable_volume_privileges();
     let mut index = Index::new();
     index.mode = 1;
 
-    for &letter in drives {
-        let vh = VolumeHandle::open(letter)?;
-        let vd = vh.volume_data()?;
-        let frs = vd.bytes_per_file_record_segment as usize;
-        let bpc = vd.bytes_per_cluster as i64;
-        let runs = mft_runs(&vh, &vd)?;
-
-        let root_idx = index
-            .push(&format!("{}:\\", letter), -1, true, 0, 0, letter)
-            .ok_or("根条目写入失败")?;
-        index.roots.push(format!("{}:\\", letter));
-
-        // 每 extent 的起始记录号
-        let mut extents: Vec<(u32, i64, i64)> = Vec::new();
-        let mut acc: u32 = 0;
-        for (lcn, clusters) in runs {
-            let n = (clusters * bpc / frs as i64) as u32;
-            extents.push((acc, lcn, clusters));
-            acc = acc.saturating_add(n);
+    // 阶段 A：各盘并行读取 + 解析（旧实现按盘串行，多盘时耗时线性累加）
+    let mut frags: Vec<(char, Vec<EntryFrag>, u32)> = Vec::with_capacity(drives.len());
+    let total = drives.len();
+    std::thread::scope(|s| -> Result<(), String> {
+        let mut handles = Vec::new();
+        for &letter in drives {
+            handles.push(s.spawn(move || (letter, scan_volume(letter))));
         }
+        let mut done = 0usize;
+        let mut got = 0usize;
+        for h in handles {
+            let (letter, r) = h.join().map_err(|_| "扫描线程崩溃".to_string())?;
+            let (entries, max_rec) = r.map_err(|e| format!("{}: {}", letter, e))?;
+            got += entries.len();
+            frags.push((letter, entries, max_rec));
+            done += 1;
+            progress(&format!("MFT 读取… {}/{} 盘（累计 {} 条）", done, total, got));
+        }
+        Ok(())
+    })?;
 
-        // 父记录号 → 条目下标（记录号即下标映射，先用 u32::MAX 占位）
-        let mut rec_map: Vec<u32> = vec![u32::MAX; acc as usize];
+    // 阶段 B：逐盘合并（父记录号 → 条目下标，两-pass）
+    for (letter, entries, max_rec) in frags {
+        let root_path = format!("{}:\\", letter);
+        let root_idx = index
+            .push(&root_path, -1, true, 0, 0, letter)
+            .ok_or("根条目写入失败")?;
+        index.roots.push(root_path);
+        let mut rec_map: Vec<u32> = vec![u32::MAX; (max_rec as usize).max(16)];
         rec_map[5] = root_idx;
-
-        // rec_no → (index 下标)，用于两-pass 父链修正
-        let mut pending: Vec<(u32, u32)> = Vec::new(); // (entry_idx, parent_rec)
-
-        let chunk_bytes = 24 * 1024 * 1024usize;
-        let nthreads = std::thread::available_parallelism()
-            .map(|v| v.get())
-            .unwrap_or(4)
-            .min(8);
-        let mut done_rec: u32 = 0;
-        let total_rec = acc.max(1);
-
-        for (start_rec, lcn, clusters) in extents {
-            let n_rec = (clusters * bpc / frs as i64) as u32;
-            let per_chunk = (chunk_bytes / frs).max(1) as u32;
-            let mut local: u32 = 0;
-            while local < n_rec {
-                let take = per_chunk.min(n_rec - local);
-                let bytes = take as usize * frs;
-                let buf = vh.read_at(
-                    lcn * bpc + (local as i64) * frs as i64,
-                    bytes,
-                )?;
-                let base_rec = start_rec + local;
-
-                // 分块多线程解析（保持结果顺序：按子块顺序拼接）
-                let sub = (take as usize).div_ceil(nthreads).max(1);
-                let mut parsed: Vec<ParsedRecord> = Vec::with_capacity(take as usize);
-                std::thread::scope(|s| {
-                    let mut handles = Vec::new();
-                    for t in 0..nthreads {
-                        let lo = t * sub;
-                        if lo >= take as usize {
-                            break;
-                        }
-                        let hi = ((t + 1) * sub).min(take as usize);
-                        let slice = &buf;
-                        let sector = vd.bytes_per_sector as usize;
-                        handles.push(s.spawn(move || {
-                            let mut out = Vec::with_capacity(hi - lo);
-                            for k in lo..hi {
-                                let off = k * frs;
-                                if off + frs > slice.len() {
-                                    break;
-                                }
-                                let rec_no = base_rec + k as u32;
-                                if rec_no < 16 || rec_no == 5 {
-                                    continue;
-                                }
-                                if let Some(r) = parse_record(
-                                    &slice[off..off + frs],
-                                    rec_no,
-                                    sector,
-                                    bpc,
-                                ) {
-                                    out.push(r);
-                                }
-                            }
-                            out
-                        }));
-                    }
-                    for h in handles {
-                        parsed.extend(h.join().unwrap_or_default());
-                    }
-                });
-
-                // 灌入索引（硬链接展开；父暂存记录号）
-                for rec in parsed {
-                    let link_names: Vec<(u8, u64, String)> = {
-                        let filtered: Vec<_> = rec
-                            .names
-                            .iter()
-                            .filter(|(ns, _, _)| *ns == 0 || *ns == 1 || *ns == 3)
-                            .cloned()
-                            .collect();
-                        let src = if filtered.is_empty() {
-                            rec.names.clone()
-                        } else {
-                            filtered
-                        };
-                        // 按 (父, 名) 去重
-                        let mut seen = std::collections::HashSet::new();
-                        src.into_iter()
-                            .filter(|(_, p, n)| seen.insert((*p, n.clone())))
-                            .collect()
-                    };
-                    let mtime = if rec.mtime != 0 {
-                        (rec.mtime - EPOCH_DIFF_100NS) / 10_000_000
-                    } else {
-                        0
-                    };
-                    for (_, parent_rec, name) in link_names {
-                        // 只跳过真正的 NTFS 元文件（rec_no < 16 已在上面排除）；
-                        // $ 前缀是合法文件名（$RECYCLE.BIN、$WinREAgent 等），必须索引，
-                        // 否则其整棵子树会因父记录缺失被错误挂到根目录。
-                        if name.is_empty() {
-                            continue;
-                        }
-                        if let Some(idx) =
-                            index.push(&name, parent_rec as i32, rec.is_dir, rec.size, mtime, letter)
-                        {
-                            if (idx as usize) < rec_map.len() {
-                                let slot = &mut rec_map[rec.rec_no as usize];
-                                if *slot == u32::MAX {
-                                    *slot = idx;
-                                }
-                            }
-                            pending.push((idx, parent_rec as u32));
-                        }
-                    }
-                }
-
-                local += take;
-                done_rec = start_rec + local;
-                if done_rec % 200_000 < take {
-                    progress(&format!(
-                        "MFT 解析… {}/{} 记录",
-                        done_rec.min(total_rec),
-                        total_rec
-                    ));
+        let mut pushed: Vec<(u32, u32)> = Vec::with_capacity(entries.len());
+        for e in &entries {
+            let Some(idx) = index.push(&e.name, e.parent_rec as i32, e.is_dir, e.size, e.mtime, letter)
+            else {
+                continue;
+            };
+            if let Some(slot) = rec_map.get_mut(e.rec_no as usize) {
+                if *slot == u32::MAX {
+                    *slot = idx;
                 }
             }
+            pushed.push((idx, e.parent_rec));
         }
-
-        // 两-pass：父记录号 → 条目下标
-        for (idx, parent_rec) in pending {
-            let mapped = rec_map
-                .get(parent_rec as usize)
-                .copied()
-                .unwrap_or(u32::MAX);
+        for (idx, parent_rec) in pushed {
+            let mapped = rec_map.get(parent_rec as usize).copied().unwrap_or(u32::MAX);
             index.set_parent(idx, if mapped == u32::MAX { root_idx } else { mapped });
         }
     }
@@ -616,15 +613,66 @@ pub fn scan_mft(
     Ok(index)
 }
 
-/// 目录遍历扫描（无管理员回退路径）。
+
+/// 子树遍历（成果：局部下标；父为 -1 表示挂到调用方指定的父条目）。
+fn scan_subtree(path: &str) -> Vec<(String, i32, bool, i64, i64)> {
+    let mut out: Vec<(String, i32, bool, i64, i64)> = Vec::new();
+    let mut stack: Vec<(String, i32)> = vec![(path.to_string(), -1)];
+    while let Some((dir, parent_local)) = stack.pop() {
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        for entry in rd.flatten() {
+            let ft = match entry.file_type() {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            if ft.is_symlink() {
+                continue; // 不穿越符号链接/联结，防环
+            }
+            let is_dir = ft.is_dir();
+            let (size, mtime) = match entry.metadata() {
+                Ok(m) => {
+                    let mt = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    (if is_dir { 0 } else { m.len() as i64 }, mt)
+                }
+                Err(_) => (0, 0),
+            };
+            let local_idx = out.len() as i32;
+            out.push((
+                entry.file_name().to_string_lossy().into_owned(),
+                parent_local,
+                is_dir,
+                size,
+                mtime,
+            ));
+            if is_dir {
+                stack.push((entry.path().to_string_lossy().into_owned(), local_idx));
+            }
+        }
+    }
+    out
+}
+
+/// 目录遍历扫描（无管理员回退路径）。一级子树并行，结果按任务顺序合并（确定性）。
 pub fn scan_traversal(
     roots: &[String],
     mut progress: impl FnMut(&str),
 ) -> Result<Index, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
     let mut index = Index::new();
     index.mode = 0;
-    let mut stack: Vec<(String, i32, char)> = Vec::new();
 
+    // 一级：建根条目，收集一级子目录作为并行任务
+    let mut tasks: Vec<(String, u32, char)> = Vec::new();
     for root in roots {
         let letter = Path::new(root)
             .to_string_lossy()
@@ -641,54 +689,83 @@ pub fn scan_traversal(
             .push(&normalized, -1, true, 0, 0, letter)
             .ok_or("根条目写入失败")?;
         index.roots.push(normalized);
-        stack.push((root.clone(), idx as i32, letter));
-    }
-
-    let mut dirs = 0usize;
-    while let Some((dir, parent_idx, letter)) = stack.pop() {
-        dirs += 1;
-        if dirs % 2000 == 0 {
-            progress(&format!(
-                "索引中… {} 条目 / {} 目录",
-                index.len(),
-                dirs
-            ));
-        }
-        let rd = match std::fs::read_dir(&dir) {
+        let rd = match std::fs::read_dir(root) {
             Ok(r) => r,
-            Err(_) => continue, // 无权限等，跳过
+            Err(_) => continue,
         };
         for entry in rd.flatten() {
             let ft = match entry.file_type() {
                 Ok(t) => t,
                 Err(_) => continue,
             };
-            // 不穿越符号链接/联结，防环
             if ft.is_symlink() {
                 continue;
             }
             let is_dir = ft.is_dir();
-            let meta = entry.metadata();
-            let (size, mtime) = match &meta {
-                Ok(m) => {
-                    let mt = m
-                        .modified()
+            let (size, mtime) = match entry.metadata() {
+                Ok(m) => (
+                    if is_dir { 0 } else { m.len() as i64 },
+                    m.modified()
                         .ok()
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    (if is_dir { 0 } else { m.len() as i64 }, mt)
-                }
+                        .unwrap_or(0),
+                ),
                 Err(_) => (0, 0),
             };
             let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(idx) = index.push(&name, parent_idx, is_dir, size, mtime, letter) {
-                if is_dir {
-                    stack.push((entry.path().to_string_lossy().into_owned(), idx as i32, letter));
-                }
+            let child = index
+                .push(&name, idx as i32, is_dir, size, mtime, letter)
+                .ok_or("条目写入失败")?;
+            if is_dir {
+                tasks.push((entry.path().to_string_lossy().into_owned(), child, letter));
             }
         }
     }
+
+    if tasks.is_empty() {
+        return Ok(index);
+    }
+
+    let nthreads = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(tasks.len());
+    let total_tasks = tasks.len();
+    let cursor = AtomicUsize::new(0);
+    let (tx, rx) = mpsc::channel::<(usize, Vec<(String, i32, bool, i64, i64)>)>();
+
+    std::thread::scope(|s| {
+        for _ in 0..nthreads {
+            let tx = tx.clone();
+            let cursor = &cursor;
+            let tasks = &tasks;
+            s.spawn(move || loop {
+                let i = cursor.fetch_add(1, Ordering::Relaxed);
+                if i >= tasks.len() {
+                    break;
+                }
+                let entries = scan_subtree(&tasks[i].0);
+                if tx.send((i, entries)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(tx);
+        let mut slots: Vec<Option<Vec<(String, i32, bool, i64, i64)>>> =
+            (0..total_tasks).map(|_| None).collect();
+        let mut done = 0usize;
+        while let Ok((i, entries)) = rx.recv() {
+            slots[i] = Some(entries);
+            done += 1;
+            if done % 16 == 0 {
+                progress(&format!("索引中… {}/{} 子树", done, total_tasks));
+            }
+        }
+        index.merge_subtrees(&tasks, slots);
+    });
+
     Ok(index)
 }
 

@@ -299,6 +299,30 @@ impl Index {
         self.flags[i as usize] |= FLAG_TOMB;
     }
 
+    /// 合并并行遍历成果：局部下标转全局，`-1` 表示挂到任务指定的父条目。
+    pub fn merge_subtrees(
+        &mut self,
+        tasks: &[(String, u32, char)],
+        slots: Vec<Option<Vec<(String, i32, bool, i64, i64)>>>,
+    ) {
+        for (i, slot) in slots.into_iter().enumerate() {
+            let (_, parent_idx, letter) = &tasks[i];
+            let entries = match slot {
+                Some(e) => e,
+                None => continue,
+            };
+            let base = self.len() as i32;
+            for (name, local_parent, is_dir, size, mtime) in entries {
+                let p = if local_parent < 0 {
+                    *parent_idx as i32
+                } else {
+                    base + local_parent
+                };
+                self.push(&name, p, is_dir, size, mtime, *letter);
+            }
+        }
+    }
+
     /// 改写父下标（MFT 两-pass 父链映射用）。
     pub fn set_parent(&mut self, i: u32, parent: u32) {
         self.parent[i as usize] = parent as i32;
